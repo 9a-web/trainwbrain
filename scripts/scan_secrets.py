@@ -36,8 +36,16 @@ PATTERNS = [
     ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), True),
     ("Приватный ключ", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"), True),
     ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"), True),
-    ("JWT-подобный секрет",
-     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), False),
+    # JWT помечен КРИТИЧНЫМ: именно такой литерал лежал в
+    # backend/.codex/auth.json (access_token + id_token) и уехал в публичный
+    # репозиторий. Это рабочий OAuth-ключ, а не «может быть, секрет».
+    ("JWT (OAuth-токен)",
+     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), True),
+    ("OAuth refresh-токен", re.compile(r"\brt\.[0-9]\.[A-Za-z0-9_-]{20,}\b"), True),
+    ("Логин:пароль в URL (прокси/БД)",
+     re.compile(r"https?://[A-Za-z0-9_.-]+:[^@/\s]{6,}@[A-Za-z0-9_.-]+"), True),
+    ("Пароль в JSON/YAML",
+     re.compile(r'(?:web_password|admin_password)"\s*:\s*"[^"]{6,}'), True),
     ("Пароль в коде",
      re.compile(r"""(?:password|passwd|pwd)\s*[:=]\s*['"][^'"\s]{8,}['"]""",
                 re.IGNORECASE), False),
@@ -101,21 +109,32 @@ def main() -> int:
         except Exception:
             continue
         for lineno, line in enumerate(text.splitlines(), 1):
-            if len(line) > 4000:      # минифицированные бандлы
-                continue
-            for name, rx, is_critical in PATTERNS:
-                for m in rx.finditer(line):
-                    val = m.group(0)
-                    if allowed(val):
-                        continue
-                    rel = path.relative_to(ROOT)
-                    masked = val[:12] + "…" + val[-4:] if len(val) > 20 else val[:8] + "…"
-                    tag = "КРИТИЧНО" if is_critical else "проверить"
-                    print(f"[{tag}] {rel}:{lineno}  {name}: {masked}")
-                    if is_critical:
-                        critical += 1
-                    else:
-                        warnings += 1
+            # ВАЖНО: раньше здесь стоял пропуск строк длиннее 4000 символов
+            # («минифицированные бандлы»). Из-за этого НЕ БЫЛ НАЙДЕН
+            # backend/.codex/auth.json — там весь JSON одной строкой на 4280
+            # символов, с живыми OAuth-токенами. То есть самое опасное
+            # (секрет одним длинным литералом) как раз и пропускалось.
+            # Теперь длинные строки не пропускаем, а режем на куски по 2000
+            # символов: regex всё равно ищет подстроку, а память не страдает.
+            if len(line) > 4000:
+                chunks = [line[i:i + 2000] for i in range(0, len(line), 2000)]
+            else:
+                chunks = [line]
+            for chunk in chunks:
+                for name, rx, is_critical in PATTERNS:
+                    for m in rx.finditer(chunk):
+                        val = m.group(0)
+                        if allowed(val):
+                            continue
+                        rel = path.relative_to(ROOT)
+                        masked = (val[:12] + "…" + val[-4:]
+                                  if len(val) > 20 else val[:8] + "…")
+                        tag = "КРИТИЧНО" if is_critical else "проверить"
+                        print(f"[{tag}] {rel}:{lineno}  {name}: {masked}")
+                        if is_critical:
+                            critical += 1
+                        else:
+                            warnings += 1
 
     print()
     if critical:
