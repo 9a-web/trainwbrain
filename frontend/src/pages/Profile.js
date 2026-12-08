@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, LogOut, Users, UserCog, UserRound, Dumbbell, Link2, X, BarChart3, ChevronRight, Bell, Calculator, ShieldCheck } from "lucide-react";
-import { toast } from "sonner";
+import { ArrowLeft, LogOut, Users, UserCog, UserRound, Dumbbell, Link2, X, BarChart3, ChevronRight, Bell, Calculator, ShieldCheck, Brain } from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { useAuth } from "@/context/AuthContext";
 import { useUser } from "@/context/UserContext";
 import { useCapabilities } from "@/hooks/useCapabilities";
@@ -14,6 +14,8 @@ import {
   coachUnlink,
   getAthleteCoach,
 } from "@/api";
+// Профиль — раздел-витрина: панель закреплена, прокрутка её не прячет.
+import { NAV_MODES, useNavRouteMode } from "@/context/NavChromeContext";
 import "@/pages/Profile.css";
 
 const PROVIDER_LABEL = { telegram: "Telegram", email: "Email", google: "Google" };
@@ -25,6 +27,8 @@ const avatarUrlFor = (u) =>
   )}&background=FF6B00&color=fff&size=80&bold=true`;
 
 export default function Profile() {
+  // Профиль — набор коротких блоков, прятать панель при скролле незачем.
+  useNavRouteMode(NAV_MODES.ALWAYS);
   const navigate = useNavigate();
   const { authUser, logout, switchMode } = useAuth();
   const { avatarUrl, env, platform } = useUser();
@@ -259,6 +263,22 @@ export default function Profile() {
         <span className="profile-nav-left">
           <span className="profile-nav-ic"><Bell size={18} /></span>
           Уведомления
+        </span>
+        <ChevronRight size={18} className="profile-nav-chev" />
+      </button>
+
+      {/* TWB Mindset AI — описание собственной модели проекта */}
+      <button
+        className="profile-nav profile-nav-mindset"
+        onClick={() => navigate("/ai")}
+        data-testid="open-mindset-ai"
+      >
+        <span className="profile-nav-left">
+          <span className="profile-nav-ic"><Brain size={18} /></span>
+          <span className="profile-nav-body">
+            <span className="profile-nav-title">TWB Mindset AI</span>
+            <span className="profile-nav-sub">Модель проекта: как она думает</span>
+          </span>
         </span>
         <ChevronRight size={18} className="profile-nav-chev" />
       </button>

@@ -7,8 +7,8 @@ import {
   Loader2,
   ChevronDown,
   ChevronUp,
-} from "lucide-react";
-import { toast } from "sonner";
+} from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import {
   createInvite,
   listInvites,
@@ -71,6 +71,11 @@ export default function InviteManager({ admin = false, presetKind = "coach_clien
 
   // форма
   const [kind, setKind] = useState(presetKind);
+  // Тип клиента. Раньше пресет не передавался с фронта, бэкенд подставлял
+  // "traincee" — то есть ЛЮБОЙ приглашённый по штатной форме получал режим
+  // «силовые заполняет тренер» (log_strength=false), а не полноценного
+  // онлайн-клиента с самостоятельным ведением. Теперь выбор явный.
+  const [preset, setPreset] = useState("online_client");
   const [maxUses, setMaxUses] = useState("1");
   const [validDays, setValidDays] = useState("30");
   const [note, setNote] = useState("");
@@ -111,6 +116,11 @@ export default function InviteManager({ admin = false, presetKind = "coach_clien
         max_uses: Math.max(1, parseInt(maxUses, 10) || 1),
         note: note.trim() || undefined,
       };
+      // Для клиентских кодов тип клиента определяет права. Админ-вкладка
+      // управляет видом инвайта отдельно, поэтому пресет шлём только тренеру.
+      if (!admin && kind === "coach_client") {
+        payload.preset = preset;
+      }
       const days = parseInt(validDays, 10);
       if (days > 0) {
         payload.expires_at = new Date(Date.now() + days * 86400000).toISOString();
@@ -207,11 +217,31 @@ export default function InviteManager({ admin = false, presetKind = "coach_clien
               </select>
             </label>
           ) : (
-            <div className="inv-form-note">
-              Вы создаёте код для клиента тренера. Подопечный получит
-              «только просмотр» силовых и самостоятельное заполнение кардио и
-              питания.
-            </div>
+            <label className="adm-field">
+              <span>Тип клиента</span>
+              <select
+                value={preset}
+                onChange={(e) => setPreset(e.target.value)}
+                data-testid="invite-preset-select"
+              >
+                <option value="online_client">
+                  Онлайн-клиент — заполняет тренировки сам
+                </option>
+                <option value="traincee">
+                  Офлайн-клиент — силовые заполняете вы
+                </option>
+                <option value="standalone">
+                  Самостоятельный — полный доступ без тренера
+                </option>
+              </select>
+              <span className="adm-hint" data-testid="invite-preset-hint">
+                {preset === "online_client"
+                  ? "Клиент сам отмечает подходы, вес и повторы в приложении — вы видите их в реальном времени."
+                  : preset === "traincee"
+                  ? "Тренировки вносите вы сами (co-scribe): клиент их только смотрит."
+                  : "Полные права, тренер не нужен. Подходит для продажи доступа без ведения."}
+              </span>
+            </label>
           )}
 
           <div className="inv-form-row">

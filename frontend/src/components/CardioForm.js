@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Activity, X, Zap, Sparkles, CheckCircle2, AlertCircle } from "lucide-react";
+import { Activity, X, Zap, Sparkles, CheckCircle2, AlertCircle } from "@/lib/tabler-icons";
 import "./CardioForm.css";
 
 const TYPES = [

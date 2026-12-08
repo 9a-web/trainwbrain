@@ -13,7 +13,10 @@ from __future__ import annotations
 import uuid
 import os
 import json
+import logging
 from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
 
 # Пространство имён для детерминированных UUID встроенных сущностей
 TWB_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_DNS, "trainwithbrain.builtin")
@@ -166,6 +169,16 @@ def scheme_tonnage(sets_scheme):
 
 
 def _exercise_doc(slug, name, muscles, secondary, equipment, category) -> dict:
+    # Синонимы («становка», «верхний блок», «присед») едут в справочник вместе с
+    # упражнением: по ним импорт заметок склеивает разные написания одного и
+    # того же движения, а конструктор предупреждает о дубле до сохранения.
+    try:
+        from exercise_names import BUILTIN_ALIASES
+        aliases = list(BUILTIN_ALIASES.get(slug) or [])
+    except Exception:                                  # модуль всегда рядом
+        aliases = []
+    # Каноническое название тоже полезно в списке синонимов только если оно
+    # отличается от name — иначе получим дубликат в интерфейсе.
     return {
         "id": builtin_id("exercise", slug),
         "slug": slug,
@@ -177,7 +190,13 @@ def _exercise_doc(slug, name, muscles, secondary, equipment, category) -> dict:
         "weight_type": "bodyweight" if equipment == "bodyweight" else "kg",
         "is_builtin": True,
         "owner_telegram_id": None,
+        "aliases": aliases,
+        "parent_slug": None,
+        "variation_label": None,
+        "description": None,
+        "created_by_constructor": False,
         "created_at": _iso_now(),
+        "updated_at": _iso_now(),
     }
 
 
@@ -463,6 +482,10 @@ async def ensure_indexes(db) -> None:
     await db.users.create_index("telegram_id", unique=True)
     await db.exercises.create_index("slug")
     await db.exercises.create_index("owner_telegram_id")
+    # Импорт заметок ищет упражнение по синониму («становка» → deadlift).
+    await db.exercises.create_index("aliases")
+    # Вариации ссылаются на базу по slug («сгибание голени лёжа в паузу»).
+    await db.exercises.create_index("parent_slug")
     await db.programs.create_index("is_builtin")
     await db.programs.create_index("owner_telegram_id")
     await db.plans.create_index("athlete_telegram_id")
@@ -478,10 +501,35 @@ async def ensure_indexes(db) -> None:
     await db.workout_sessions.create_index([("athlete_telegram_id", 1), ("status", 1)])
     await db.workout_sessions.create_index("finished_at")
     # Одна активная (in_progress) сессия на спортсмена — защита от гонки двух стартов.
+    # NB: имя задано явно. Автоимя (`athlete_telegram_id_1`) уже занято обычным
+    # индексом выше, и Mongo отказывается создавать второй индекс с тем же
+    # именем — из-за этого раньше падал весь `ensure_indexes` (и не создавались
+    # индексы инвайтов, ИИ-задач и черновиков импорта).
+    # Если в базе уже накопились дубли «in_progress» (исторические данные),
+    # построение уникального индекса падает — и раньше это обрывало создание
+    # ВСЕХ последующих индексов. Поэтому здесь и ниже ошибка не пробрасывается:
+    # пишем предупреждение и продолжаем.
+    try:
+        await db.workout_sessions.create_index(
+            "athlete_telegram_id",
+            name="uniq_active_session_per_athlete",
+            unique=True,
+            partialFilterExpression={"status": "in_progress"},
+        )
+    except Exception as exc:
+        logger.warning(f"index uniq_active_session_per_athlete skipped: {exc}")
+    # Дневник: идемпотентность создания записи по client_key (двойной тап/ретрай
+    # не создаёт дубликат; старые записи без ключа не конфликтуют) + история по дням.
+    try:
+        await db.workout_sessions.create_index(
+            [("athlete_telegram_id", 1), ("client_key", 1)],
+            unique=True,
+            partialFilterExpression={"client_key": {"$type": "string"}},
+        )
+    except Exception as exc:
+        logger.warning(f"index athlete_client_key skipped: {exc}")
     await db.workout_sessions.create_index(
-        "athlete_telegram_id",
-        unique=True,
-        partialFilterExpression={"status": "in_progress"},
+        [("athlete_telegram_id", 1), ("mode", 1), ("date", -1)]
     )
     await db.plan_day_marks.create_index(
         [("plan_id", 1), ("week_index", 1), ("day_index", 1)], unique=True
@@ -498,7 +546,18 @@ async def ensure_indexes(db) -> None:
     await db.user_sessions.create_index("session_token", unique=True)
     # TTL работает только с BSON Date — сессии пишут expires_at как datetime.
     await db.user_sessions.create_index("expires_at", expireAfterSeconds=0)
-    await db.users.create_index("email", unique=True, sparse=True)
+    # NB: sparse-unique по email НЕ пропускает несколько документов с
+    # `email: null` (null — это значение, а не «поля нет»). Telegram/гостевые
+    # пользователи и клиенты, созданные тренером до регистрации, email не имеют,
+    # поэтому уникальность ограничиваем только строковыми адресами.
+    try:
+        await db.users.drop_index("email_1")
+    except Exception:
+        pass
+    await db.users.create_index(
+        "email", unique=True,
+        partialFilterExpression={"email": {"$type": "string"}},
+    )
     # Дополнительные индексы для производительности
     await db.coach_links.create_index("coach_telegram_id")
     await db.diary_chats.create_index("user_telegram_id")
@@ -511,6 +570,12 @@ async def ensure_indexes(db) -> None:
     await db.invite_codes.create_index("created_by")
     await db.invite_codes.create_index("status")
     await db.invite_codes.create_index("assigned_coach_telegram_id")
+    # Именные коды «клиент до регистрации»: по этому полю ищется placeholder
+    # при redeem и подтягивается бейдж «ожидает входа» в списке клиентов.
+    await db.invite_codes.create_index("target_athlete_telegram_id")
+    # Черновики импорта истории из заметок тренера.
+    await db.note_import_drafts.create_index("id", unique=True)
+    await db.note_import_drafts.create_index([("coach_telegram_id", 1), ("created_at", -1)])
     await db.users.create_index("access_tier")
     await db.users.create_index("roles")
     await db.users.create_index("onboarded_at")
@@ -525,6 +590,10 @@ async def ensure_indexes(db) -> None:
     await db.goals.create_index([("athlete_telegram_id", 1), ("status", 1)])
     await db.goals.create_index("created_by")
     await db.workout_sessions.create_index([("athlete_telegram_id", 1), ("date", 1)])
+    # Калибровка
+    await db.calibration_points.create_index([("athlete_telegram_id", 1), ("exercise_slug", 1), ("status", 1)])
+    await db.calibration_points.create_index([("athlete_telegram_id", 1), ("status", 1)])
+    await db.calibration_points.create_index("coach_telegram_id")
 
 
 async def ensure_phase1_backfill(db) -> None:

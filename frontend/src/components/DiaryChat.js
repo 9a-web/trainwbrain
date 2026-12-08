@@ -1,9 +1,18 @@
 import React, { useState, useRef, useEffect } from "react";
 import { diaryChat } from "@/api";
+// Нижняя навигация уступает место полю ввода: без этого она висела поверх
+// кнопки «→» и нижней части переписки.
+import { NAV_MODES, useNavRouteMode } from "@/context/NavChromeContext";
 import "@/components/Diary.css";
 
 // Чат с персональным ИИ-тренером (многоходовой, thread_id сохраняется).
 const DiaryChat = ({ open, onClose }) => {
+  // Хук — до раннего `if (!open)`, иначе порядок хуков поедет. Просим HIDDEN
+  // только пока чат действительно открыт: держать запрос в стеке постоянно
+  // значило бы, что закрытый (но смонтированный) чат глушит панель на всём
+  // экране дневника.
+  const navMode = open ? NAV_MODES.HIDDEN : NAV_MODES.AUTO;
+  useNavRouteMode(navMode);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [threadId, setThreadId] = useState(null);

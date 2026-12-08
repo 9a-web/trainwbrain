@@ -1,15 +1,17 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Eye, EyeOff, Dumbbell, Check, RefreshCw, Pencil, Radio, ChevronRight, BarChart3, Share2, Download, Activity, Flame, Route, PenLine } from "lucide-react";
-import { toast } from "sonner";
+import { ArrowLeft, Eye, EyeOff, Dumbbell, Check, RefreshCw, Pencil, Radio, ChevronRight, BarChart3, Share2, Download, Activity, Flame, Route, PenLine, Wand2 } from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { useUser } from "@/context/UserContext";
 import {
   getCoachClientPlan, getUserById, getTemplates, createPlan,
   setPlanVisibility, publishPlanWeek, setPlanTrainingDays, getCoachClientSession,
   sharePlan, exportPlanFile, getCardioStats,
+  getCoachClientAccess, setCoachClientLogStrength,
 } from "@/api";
 import { useRealtime } from "@/hooks/useRealtime";
 import Portal from "@/components/Portal";
+import AutoPlanModal from "@/components/AutoPlanModal";
 import { haptic, hapticNotify } from "@/lib/platform";
 import { useCapabilities } from "@/hooks/useCapabilities";
 import { useBackButton } from "@/hooks/useTelegramUI";
@@ -113,6 +115,10 @@ export default function CoachClient() {
   const [sharing, setSharing] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [cardio, setCardio] = useState(null);
+  const [autoPlanOpen, setAutoPlanOpen] = useState(false);
+  // Режим заполнения силовых клиентом: null — ещё не загружено/недоступно.
+  const [selfLog, setSelfLog] = useState(null);
+  const [accessBusy, setAccessBusy] = useState(false);
 
   const refetchLive = useCallback(async () => {
     if (!coachId || !aid) return;
@@ -146,6 +152,9 @@ export default function CoachClient() {
         return null;
       });
       setPlan(p);
+      // Кто заполняет силовые: онлайн-клиент сам (log_strength=true) или тренер.
+      const access = await getCoachClientAccess(coachId, aid).catch(() => null);
+      setSelfLog(access?.permissions ? !!access.permissions.log_strength : null);
     } finally {
       setLoading(false);
     }
@@ -218,6 +227,30 @@ export default function CoachClient() {
       toast.error("Не удалось изменить видимость");
     } finally {
       setBusy(false);
+    }
+  };
+
+  // Переключить, кто заполняет силовые клиенту: клиент сам ↔ тренер за него.
+  const toggleSelfLog = async () => {
+    if (selfLog === null || accessBusy) return;
+    haptic("medium");
+    const next = !selfLog;
+    setSelfLog(next); // оптимистично
+    setAccessBusy(true);
+    try {
+      const access = await setCoachClientLogStrength(coachId, aid, next);
+      if (access?.permissions) setSelfLog(!!access.permissions.log_strength);
+      hapticNotify("success");
+      toast.success(
+        next
+          ? "Клиент заполняет тренировки сам — план по-прежнему ведёте вы"
+          : "Тренировки заполняете вы"
+      );
+    } catch (e) {
+      setSelfLog(!next); // откат оптимистичного состояния
+      toast.error("Не удалось изменить режим заполнения");
+    } finally {
+      setAccessBusy(false);
     }
   };
 
@@ -319,9 +352,27 @@ export default function CoachClient() {
           <div className="coach-noplan" data-testid="client-noplan-block">
             <Dumbbell size={26} />
             <p>У спортсмена нет активной программы.</p>
+            <p className="coach-noplan-sub">
+              Это не мешает работе: ведите дневник вживую или подберите план
+              автоматически по прошлым занятиям.
+            </p>
+            <button
+              className="coach-primary-btn"
+              onClick={() => { haptic("light"); navigate(`/coach/diary?athlete=${aid}`); }}
+              data-testid="no-plan-diary-btn"
+            >
+              <PenLine size={16} /> Вести дневник
+            </button>
+            <button
+              className="coach-primary-btn is-secondary"
+              onClick={() => { haptic("light"); setAutoPlanOpen(true); }}
+              data-testid="no-plan-autoplan-btn"
+            >
+              <Wand2 size={16} /> Подобрать план автоматически
+            </button>
             {!picking ? (
-              <button className="coach-primary-btn" onClick={openPicker} data-testid="assign-program-btn">
-                Назначить программу
+              <button className="coach-text-btn" onClick={openPicker} data-testid="assign-program-btn">
+                Назначить готовую программу
               </button>
             ) : null}
           </div>
@@ -379,7 +430,7 @@ export default function CoachClient() {
           {/* Дневник тренера: запись тренировок в реальном времени */}
           <button
             className="cl-live-entry"
-            onClick={() => { haptic("medium"); navigate(`/coach/diary`); }}
+            onClick={() => { haptic("medium"); navigate(`/coach/diary?athlete=${aid}`); }}
             data-testid="open-diary-btn"
             style={{ borderColor: "rgba(255, 138, 36, 0.3)" }}
           >
@@ -487,6 +538,24 @@ export default function CoachClient() {
               {isPublished ? (<><EyeOff size={16} /> Скрыть (вернуть в черновик)</>) : (<><Eye size={16} /> Опубликовать для спортсмена</>)}
             </button>
           </div>
+
+          {/* Автоподбор нового плана по истории */}
+          <button
+            className="cl-live-entry cl-autoplan-entry"
+            onClick={() => { haptic("light"); setAutoPlanOpen(true); }}
+            data-testid="open-autoplan-btn"
+          >
+            <span className="cl-live-entry-left">
+              <Wand2 size={18} style={{ color: "#FF8A24" }} />
+              <span className="cl-live-entry-text">
+                <span className="cl-live-entry-title">Автоподбор плана</span>
+                <span className="cl-live-entry-sub">
+                  По прошлым занятиям, новым упражнениям и периодизации
+                </span>
+              </span>
+            </span>
+            <ChevronRight size={20} className="client-chevron" />
+          </button>
 
           {/* Поделиться / экспорт */}
           <div className="coach-block" data-testid="share-export-block">
@@ -608,6 +677,42 @@ export default function CoachClient() {
         </>
       )}
 
+      {/* Кто заполняет силовые: онлайн-клиент сам или тренер за него (офлайн) */}
+      {!loading && athlete ? (
+        <div className="coach-block" data-testid="client-access-block">
+          <div className="coach-block-head">
+            <div>
+              <div className="coach-block-title">Кто заполняет тренировки</div>
+              <div className="coach-block-sub">
+                {selfLog === null
+                  ? "Не удалось определить режим заполнения"
+                  : selfLog
+                    ? "Клиент ведёт силовые сам — план по-прежнему ведёте вы"
+                    : "Офлайн-клиент: силовые заполняете вы за него"}
+              </div>
+            </div>
+            {selfLog !== null ? (
+              <span className={`vis-badge ${selfLog ? "vis-published" : "vis-draft"}`}>
+                {selfLog ? "заполняет сам" : "заполняет тренер"}
+              </span>
+            ) : null}
+          </div>
+          <button
+            className={`coach-primary-btn ${selfLog ? "is-secondary" : ""}`}
+            onClick={toggleSelfLog}
+            disabled={busy || accessBusy || selfLog === null}
+            aria-pressed={!!selfLog}
+            data-testid="client-log-strength-toggle"
+          >
+            {accessBusy
+              ? "Сохраняем…"
+              : selfLog
+                ? (<><PenLine size={16} /> Заполняю я (тренер)</>)
+                : (<><Dumbbell size={16} /> Клиент заполняет сам</>)}
+          </button>
+        </div>
+      ) : null}
+
       {assignTpl ? (
         <AssignModal
           tpl={assignTpl}
@@ -616,6 +721,14 @@ export default function CoachClient() {
           onSubmit={(payload) => assign(assignTpl, payload)}
         />
       ) : null}
+
+      <AutoPlanModal
+        open={autoPlanOpen}
+        onClose={() => setAutoPlanOpen(false)}
+        coachId={coachId}
+        athlete={athlete ? { ...athlete, telegram_id: athlete.telegram_id || aid } : { telegram_id: aid }}
+        onApplied={loadPlan}
+      />
     </div>
   );
 }

@@ -2,7 +2,7 @@
   min-height: 100vh;
   background: #1c1c1c;
   color: #fff;
-  padding: 40px 20px 60px;
+  padding: 40px 20px calc(var(--twb-nav-space, 86px) + 8px);
   max-width: 600px;
   margin: 0 auto;
 }

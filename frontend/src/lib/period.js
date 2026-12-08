@@ -9,4 +9,6 @@ export const PERIODS = [
 ];
 
 export const PERIOD_MAP = Object.fromEntries(PERIODS.map((p) => [p.key, p.label]));
-export const DEFAULT_PERIOD = "week";
+// «неделя» по умолчанию давала ложнопустой экран: у клиента с тренировками
+// месяц назад статистика показывала «Пока нет силовых тренировок».
+export const DEFAULT_PERIOD = "month";

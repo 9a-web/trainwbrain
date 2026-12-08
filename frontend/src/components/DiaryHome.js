@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from "react";
-import { toast } from "sonner";
-import { Plus } from "lucide-react";
+import { toast } from "@/lib/toast";
+import { Plus } from "@/lib/tabler-icons";
 import { useUser } from "@/context/UserContext";
 import {
   listDiarySessions,
@@ -17,6 +17,7 @@ import DiaryComposer from "@/components/DiaryComposer";
 import DiaryChat from "@/components/DiaryChat";
 import WorkoutView from "@/components/WorkoutView";
 import { DayCard } from "@/components/DateSelector";
+import { NAV_MODES, useNavRouteMode } from "@/context/NavChromeContext";
 import "@/components/DateSelector.css";
 import "@/components/Diary.css";
 
@@ -72,6 +73,9 @@ const AiFeedback = ({ fb }) => {
 const DiaryHome = () => {
   const { user } = useUser();
   const tg = user?.telegram_id;
+  // Дневник — самостоятельный экран с композером записи и листами поверх:
+  // постоянная панель здесь только перекрывает нижние кнопки.
+  useNavRouteMode(NAV_MODES.HIDDEN);
   const [weekOffset, setWeekOffset] = useState(0);
   const [selected, setSelected] = useState(toISO(new Date()));
   const [sessions, setSessions] = useState([]);

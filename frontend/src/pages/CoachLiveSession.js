@@ -1,18 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Wifi, WifiOff, CheckCircle2, Dumbbell, Radio, Square, Play } from "lucide-react";
-import { toast } from "sonner";
+import { ArrowLeft, Wifi, WifiOff, CheckCircle2, Dumbbell, Radio, Square, Play } from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { useUser } from "@/context/UserContext";
 import {
   getUserById, getCoachClientPlan, getCoachClientSession,
   sessionExerciseAction, editSessionExercise, finishSession, resumeSession, logSessionSet,
-  startSession,
+  startSession, coachGetActiveDiary,
 } from "@/api";
 import WorkoutView from "@/components/WorkoutView";
 import { useRealtime } from "@/hooks/useRealtime";
-import { useCapabilities } from "@/hooks/useCapabilities";
 import { haptic, hapticNotify } from "@/lib/platform";
+import { apiErrorText } from "@/lib/apiError";
 import { useBackButton } from "@/hooks/useTelegramUI";
+// Живая тренировка — полноэкранный режим с липким футером: навигация прячется.
+import { NAV_MODES, useNavRouteMode } from "@/context/NavChromeContext";
 import "./Coach.css";
 import "./CoachLive.css";
 
@@ -23,6 +25,13 @@ const avatarFor = (a) => {
 };
 
 const DOW = { 1: "Пн", 2: "Вт", 3: "Ср", 4: "Чт", 5: "Пт", 6: "Сб", 7: "Вс" };
+/** Локальная календарная дата (toISOString() даёт UTC и «съезжает» вечером). */
+const localDateISO = () => {
+  const d = new Date();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${m}-${day}`;
+};
 const todayWeekday = () => {
   const jd = new Date().getDay(); // 0=Вс..6=Сб
   return jd === 0 ? 7 : jd;
@@ -32,16 +41,20 @@ export default function CoachLiveSession() {
   const { athleteId } = useParams();
   const aid = Number(athleteId);
   const { user } = useUser();
-  const { can } = useCapabilities();
   const coachId = user?.telegram_id;
   const navigate = useNavigate();
   useBackButton(true, () => navigate(`/coach/${aid}`));
+  // Весь экран занят живой записью; панели снизу здесь нечего делать.
+  useNavRouteMode(NAV_MODES.HIDDEN);
 
   const [athlete, setAthlete] = useState(null);
   const [plan, setPlan] = useState(null);
   const [session, setSession] = useState(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  // Живая запись дневника (mode="diary") живёт на своём экране: здесь только
+  // подсказываем про неё, чтобы тренер не искал «пропавшую» тренировку.
+  const [diaryLive, setDiaryLive] = useState(null);
 
   const sessionRef = useRef(null);
   useEffect(() => { sessionRef.current = session; }, [session]);
@@ -52,6 +65,16 @@ export default function CoachLiveSession() {
     try {
       const s = await getCoachClientSession(coachId, aid);
       setSession(s || null);
+    } catch (e) {
+      /* no-op */
+    }
+  }, [coachId, aid]);
+
+  const refetchDiary = useCallback(async () => {
+    if (!coachId || !aid) return;
+    try {
+      const d = await coachGetActiveDiary(coachId, aid).catch(() => null);
+      setDiaryLive(d || null);
     } catch (e) {
       /* no-op */
     }
@@ -82,6 +105,8 @@ export default function CoachLiveSession() {
         if (!cancelled) setPlan(p);
         const s = await getCoachClientSession(coachId, aid).catch(() => null);
         if (!cancelled) setSession(s || null);
+        const d = await coachGetActiveDiary(coachId, aid).catch(() => null);
+        if (!cancelled) setDiaryLive(d || null);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -103,10 +128,16 @@ export default function CoachLiveSession() {
       } else {
         refetchSession();
       }
+    } else if (t.startsWith("diary.")) {
+      if (!evt.payload?.athlete_telegram_id || evt.payload.athlete_telegram_id === aid) {
+        refetchDiary();
+        // Живая запись дневника завершена — перечитываем и план-сессию.
+        if (t === "diary.updated" && evt.payload?.session?.status === "finished") refetchSession();
+      }
     } else if (t.startsWith("plan") || t.startsWith("week") || t.startsWith("training_days")) {
       refetchPlan();
     }
-  }, [aid, refetchSession, refetchPlan]);
+  }, [aid, refetchSession, refetchPlan, refetchDiary]);
 
   const { connected, online } = useRealtime({ planId: plan?.id || null, enabled: !!plan?.id, onEvent });
 
@@ -164,13 +195,24 @@ export default function CoachLiveSession() {
   // ---- действия тренера (co-scribe) ----
   const handleAction = async (order, action) => {
     if (!session) return;
+    const wasLive = session.status === "in_progress";
     haptic(action === "done" ? "medium" : "light");
     try {
       const s = await sessionExerciseAction(session.id, order, action, "coach", coachId);
       setSession(s);
+      // Отметили последнее упражнение — сервер завершил тренировку сам. Говорим
+      // об этом явно, иначе экран «прыгает» в завершённое состояние без причины.
+      if (wasLive && s?.status === "finished") {
+        toast.info("Все упражнения отмечены — тренировка завершена", {
+          description: "Нужно что-то исправить? Нажмите «Продолжить тренировку».",
+        });
+      }
     } catch (e) {
       hapticNotify("error");
-      toast.error(e?.response?.status === 403 ? "Нет доступа" : "Не удалось обновить упражнение");
+      if (e?.response?.status === 403) toast.error("Нет доступа");
+      else if (e?.response?.status === 409) toast.error(apiErrorText(e, "Тренировка изменилась — обновите"));
+      else toast.error("Не удалось обновить упражнение");
+      refetchSession();
     }
   };
 
@@ -181,7 +223,8 @@ export default function CoachLiveSession() {
       setSession(s);
       toast.success("Упражнение обновлено");
     } catch (e) {
-      toast.error("Не удалось сохранить");
+      toast.error(apiErrorText(e, "Не удалось сохранить"));
+      refetchSession();
     }
   };
 
@@ -193,7 +236,10 @@ export default function CoachLiveSession() {
       setSession(s);
     } catch (e) {
       hapticNotify("error");
-      toast.error(e?.response?.status === 403 ? "Нет доступа" : "Не удалось сохранить подход");
+      if (e?.response?.status === 403) toast.error("Нет доступа");
+      else if (e?.response?.status === 409) toast.error(apiErrorText(e, "Подход не сохранён — тренировка изменилась"));
+      else toast.error("Не удалось сохранить подход");
+      refetchSession();
     }
   };
 
@@ -206,7 +252,8 @@ export default function CoachLiveSession() {
       hapticNotify("success");
       toast.success("Тренировка завершена");
     } catch (e) {
-      toast.error("Не удалось завершить тренировку");
+      toast.error(apiErrorText(e, "Не удалось завершить тренировку"));
+      refetchSession();
     } finally {
       setBusy(false);
     }
@@ -252,7 +299,7 @@ export default function CoachLiveSession() {
     if (!plan || startDay == null) return;
     setBusy(true);
     try {
-      const dateISO = new Date().toISOString().slice(0, 10);
+      const dateISO = localDateISO();
       const s = await startSession({
         plan_id: plan.id,
         athlete_telegram_id: aid,
@@ -328,6 +375,17 @@ export default function CoachLiveSession() {
         <div className="coach-noplan" data-testid="cl-noplan">
           <Dumbbell size={26} />
           <p>У спортсмена нет активной программы.</p>
+          <p className="coach-noplan-sub">
+            Тренировку всё равно можно записать: дневник тренера работает без плана,
+            в реальном времени или после занятия.
+          </p>
+          <button
+            className="coach-primary-btn"
+            onClick={() => navigate(`/coach/diary?athlete=${aid}`)}
+            data-testid="cl-open-diary-btn"
+          >
+            <Radio size={16} /> Вести дневник
+          </button>
           <button className="coach-primary-btn is-secondary" onClick={() => navigate(`/coach/${aid}`)}>
             К карточке подопечного
           </button>
@@ -340,6 +398,20 @@ export default function CoachLiveSession() {
             Дождитесь, пока спортсмен нажмёт «Начать», или запустите тренировку сами — под диктовку
             {connected ? " (соединение активно)." : "."}
           </p>
+          {diaryLive ? (
+            <div className="cl-diary-live" data-testid="cl-diary-live">
+              <div className="cl-diary-live-title">
+                Идёт живая запись дневника{diaryLive.title ? ` · ${diaryLive.title}` : ""}
+              </div>
+              <button
+                className="coach-primary-btn is-secondary"
+                onClick={() => navigate(`/coach/diary?athlete=${aid}`)}
+                data-testid="cl-open-live-diary-btn"
+              >
+                <Radio size={15} /> Открыть запись
+              </button>
+            </div>
+          ) : null}
           {startDays.length ? (
             <div className="cl-start-box" data-testid="cl-start-box">
               <div className="cl-start-label">Неделя {startWeek} · выберите день</div>
@@ -405,7 +477,7 @@ export default function CoachLiveSession() {
             isPreview={false}
             mode="coach"
             paused={!!session.paused}
-            readOnly={!can("log_strength")}
+            readOnly={false}
             onAction={handleAction}
             onEditSave={handleEditSave}
             onSetLog={handleSetLog}

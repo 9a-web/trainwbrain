@@ -1,8 +1,9 @@
 import * as React from "react"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
-import { X } from "lucide-react"
+import { X } from "@/lib/tabler-icons"
 
 import { cn } from "@/lib/utils"
+import { useNavOverlay } from "@/context/NavChromeContext"
 
 const Dialog = DialogPrimitive.Root
 
@@ -23,6 +24,15 @@ const DialogOverlay = React.forwardRef(({ className, ...props }, ref) => (
 ))
 DialogOverlay.displayName = DialogPrimitive.Overlay.displayName
 
+/* Сообщает нижней навигации, что открыт оверлей. Живёт ВНУТРИ Portal, а не в
+   DialogContent: Radix держит детей портала вне DOM, пока Root закрыт, поэтому
+   здесь «смонтирован» действительно значит «на экране». Сам DialogContent
+   монтируется и при закрытом Root — там флаг был бы всегда true. */
+const DialogNavSlot = () => {
+  useNavOverlay(true)
+  return null
+}
+
 const DialogContent = React.forwardRef(({ className, children, ...props }, ref) => (
   <DialogPortal>
     <DialogOverlay />
@@ -33,6 +43,7 @@ const DialogContent = React.forwardRef(({ className, children, ...props }, ref) 
         className
       )}
       {...props}>
+      <DialogNavSlot />
       {children}
       <DialogPrimitive.Close
         className="absolute right-4 top-4 rounded-sm opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:pointer-events-none data-[state=open]:bg-accent data-[state=open]:text-muted-foreground">

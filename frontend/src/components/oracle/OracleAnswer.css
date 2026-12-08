@@ -1,0 +1,372 @@
+/**
+ * Карточка ответа Оракула (.oans).
+ * Наследует токены из tokens.css — правки палитры делать только там.
+ */
+.oans {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--orc-s3);
+  padding: var(--orc-s4);
+  border-radius: var(--orc-r-lg);
+  background: var(--orc-surface);
+  border: 1px solid var(--orc-line);
+  box-shadow: var(--orc-shadow-1);
+  color: var(--orc-text);
+  font-size: var(--orc-fs-md);
+  line-height: var(--orc-lh);
+}
+
+.oans.compact { padding: var(--orc-s3); gap: var(--orc-s2); }
+
+/* ---------- шапка ---------- */
+.oans-head {
+  display: flex;
+  align-items: center;
+  gap: var(--orc-s2);
+  min-width: 0;
+}
+
+.oans-avatar {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--orc-r-pill);
+  background: var(--orc-accent-soft);
+  border: 1px solid var(--orc-accent-line);
+  color: var(--orc-accent-2);
+}
+
+.oans-title {
+  font-size: var(--orc-fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.oans-decision {
+  flex: none;
+  padding: 2px 9px;
+  border-radius: var(--orc-r-pill);
+  font-size: var(--orc-fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+}
+.oans-decision.yes { color: var(--orc-ok); background: rgba(59, 209, 111, 0.12); border-color: rgba(59, 209, 111, 0.3); }
+.oans-decision.no { color: var(--orc-danger); background: rgba(255, 90, 90, 0.12); border-color: rgba(255, 90, 90, 0.3); }
+.oans-decision.unknown { color: var(--orc-text-dim); background: rgba(255, 255, 255, 0.06); border-color: var(--orc-line); }
+.oans-decision.plan { color: var(--orc-info); background: rgba(79, 195, 247, 0.12); border-color: rgba(79, 195, 247, 0.3); }
+
+.oans-head-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 2px;
+}
+.oans-icon-btn {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--orc-r-sm);
+  background: transparent;
+  /* Иконки в шапке ответа (копировать / ответить заново) были на
+     --orc-text-mute и терялись на тёмной поверхности. */
+  color: var(--orc-text-dim);
+  cursor: pointer;
+  transition: color var(--orc-dur) var(--orc-ease), background var(--orc-dur) var(--orc-ease);
+}
+.oans-icon-btn:hover,
+.oans-icon-btn:focus-visible {
+  color: var(--orc-text);
+  background: var(--orc-surface-2);
+}
+
+/* ---------- шаги агента ---------- */
+.oans-steps { margin-top: -2px; min-width: 0; }
+.oans-steps-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: var(--orc-s2);
+  padding: 7px 10px;
+  border: 1px dashed var(--orc-line-strong);
+  border-radius: var(--orc-r-sm);
+  background: transparent;
+  color: var(--orc-text-dim);
+  font-size: var(--orc-fs-sm);
+  text-align: left;
+  cursor: pointer;
+}
+.oans-steps-icon { color: var(--orc-ok); display: grid; place-items: center; flex: none; }
+.oans-steps-icon.warn { color: var(--orc-warn); }
+.oans-steps-title { flex: none; color: var(--orc-text); font-weight: 600; }
+.oans-steps-tools {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--orc-text-mute);
+  font-size: var(--orc-fs-xs);
+}
+.oans-steps-toggle svg:last-child { margin-left: auto; flex: none; }
+
+.oans-steps-list {
+  list-style: none;
+  margin: var(--orc-s2) 0 0;
+  padding: 0 0 0 var(--orc-s3);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--orc-fs-sm);
+  color: var(--orc-text-dim);
+  border-left: 1px solid var(--orc-line);
+  margin-left: 6px;
+}
+.oans-steps-list li { display: flex; align-items: baseline; gap: var(--orc-s2); }
+.oans-step-dot {
+  flex: none;
+  width: 6px; height: 6px;
+  border-radius: var(--orc-r-pill);
+  background: var(--orc-ok);
+}
+.oans-steps-list li.skip .oans-step-dot { background: var(--orc-text-mute); }
+.oans-step-label { color: var(--orc-text); }
+.oans-step-detail { color: var(--orc-text-mute); font-size: var(--orc-fs-xs); }
+
+/* ---------- тело ---------- */
+.oans-reason {
+  font-size: var(--orc-fs-sm);
+  color: var(--orc-text-dim);
+  padding-left: var(--orc-s3);
+  border-left: 2px solid var(--orc-accent-line);
+}
+
+.oans-section { display: flex; flex-direction: column; gap: var(--orc-s2); }
+.oans-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--orc-fs-sm);
+  font-weight: 600;
+  color: var(--orc-text-dim);
+}
+
+.oans-followup {
+  display: flex;
+  gap: var(--orc-s2);
+  align-items: flex-start;
+  padding: 10px 12px;
+  border-radius: var(--orc-r-sm);
+  background: rgba(255, 176, 32, 0.10);
+  border: 1px solid rgba(255, 176, 32, 0.28);
+  color: #ffd08a;
+  font-size: var(--orc-fs-sm);
+}
+.oans-followup svg { flex: none; margin-top: 2px; }
+
+.oans-fallback {
+  display: flex;
+  gap: var(--orc-s2);
+  align-items: center;
+  padding: 9px 12px;
+  border-radius: var(--orc-r-sm);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px dashed var(--orc-line-strong);
+  color: var(--orc-text-dim);
+  font-size: var(--orc-fs-sm);
+}
+.oans-fallback svg { flex: none; }
+
+.oans-recovery {
+  display: flex;
+  align-items: center;
+  gap: var(--orc-s2);
+  padding: 9px 12px;
+  border-radius: var(--orc-r-sm);
+  background: var(--orc-surface-2);
+  font-size: var(--orc-fs-sm);
+}
+.oans-recovery-label { display: flex; align-items: center; gap: 6px; color: var(--orc-text-dim); }
+.oans-recovery-verdict { margin-left: auto; font-weight: 600; }
+.oans-recovery-verdict.ready { color: var(--orc-ok); }
+.oans-recovery-verdict.rest { color: var(--orc-danger); }
+.oans-recovery-verdict.soon { color: var(--orc-warn); }
+.oans-recovery-verdict.unknown { color: var(--orc-text-mute); }
+
+/* ---------- действия ---------- */
+.oans-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--orc-s2);
+  padding-top: var(--orc-s2);
+  border-top: 1px solid var(--orc-line);
+}
+.oans-actions-title {
+  font-size: var(--orc-fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--orc-text-dim);
+}
+.oans-action {
+  display: flex;
+  align-items: center;
+  gap: var(--orc-s3);
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--orc-r-md);
+  border: 1px solid var(--orc-line-strong);
+  background: var(--orc-surface-2);
+  color: var(--orc-text);
+  text-align: left;
+  cursor: pointer;
+  transition: transform var(--orc-dur) var(--orc-ease),
+              border-color var(--orc-dur) var(--orc-ease),
+              background var(--orc-dur) var(--orc-ease);
+}
+.oans-action:active { transform: scale(0.985); }
+.oans-action:hover:not(:disabled) { border-color: var(--orc-accent-line); }
+.oans-action:disabled { opacity: 0.6; cursor: default; }
+.oans-action.danger { border-color: rgba(255, 176, 32, 0.3); }
+.oans-action.applied { opacity: 0.58; }
+.oans-action.applied .oans-action-title { text-decoration: line-through; }
+
+.oans-action-icon {
+  flex: none;
+  width: 30px; height: 30px;
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-sm);
+  background: var(--orc-surface-3);
+  color: var(--orc-accent-2);
+}
+.oans-action-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.oans-action-title { font-size: var(--orc-fs-md); font-weight: 600; }
+.oans-action-why { font-size: var(--orc-fs-sm); color: var(--orc-text-dim); }
+.oans-action > svg:last-child { margin-left: auto; flex: none; color: var(--orc-text-mute); }
+
+/* ---------- источники ---------- */
+.oans-facts { display: flex; flex-direction: column; gap: var(--orc-s2); }
+.oans-facts-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: var(--orc-text-dim);
+  font-size: var(--orc-fs-sm);
+  cursor: pointer;
+}
+.oans-facts-toggle:hover { color: var(--orc-text); }
+
+.oans-facts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.oans-facts-list li {
+  display: flex;
+  gap: var(--orc-s2);
+  align-items: flex-start;
+  padding: 8px 10px;
+  border-radius: var(--orc-r-sm);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: var(--orc-fs-sm);
+  color: var(--orc-text-dim);
+}
+.oans-fact-num {
+  flex: none;
+  min-width: 17px;
+  height: 17px;
+  margin-top: 1px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--orc-r-pill);
+  background: var(--orc-accent-soft);
+  color: var(--orc-accent-2);
+  font-size: 10px;
+  font-weight: 700;
+}
+.oans-fact-kind {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: var(--orc-r-pill);
+  background: var(--orc-surface-3);
+  color: var(--orc-text);
+  font-size: var(--orc-fs-xs);
+  white-space: nowrap;
+}
+.oans-fact-text { min-width: 0; word-break: break-word; }
+.oans-fact-ref {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: var(--orc-r-pill);
+  background: var(--orc-accent-soft);
+  color: var(--orc-accent-2);
+  font-size: var(--orc-fs-xs);
+}
+
+/* ---------- follow-up ---------- */
+.oans-followups { display: flex; flex-direction: column; gap: var(--orc-s2); }
+.oans-followups-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  /* Подпись «Спросить дальше» на 10.5px в #8f8f8f давала ~3:1 при норме
+     4.5:1 — подняли кегль и цвет до читаемых. */
+  color: var(--orc-text-dim);
+}
+/* Подсказки переносятся строками, а не уезжают в горизонтальный скролл:
+   наполовину обрезанный чип («Что н…») не намекал на прокрутку и выглядел
+   как обрезанный текст. */
+.oans-followups-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--orc-s2);
+}
+
+.oans-chip {
+  flex: 0 1 auto;
+  max-width: 100%;
+  padding: 8px 13px;
+  border-radius: var(--orc-r-md);
+  border: 1px solid var(--orc-line-strong);
+  background: transparent;
+  color: var(--orc-text);
+  font-size: var(--orc-fs-sm);
+  /* Вопросы-подсказки длинные («…в приседе (соревновательный)?») — в одну
+     строку с многоточием они читались как «…(соревновательный) з…», то есть
+     смысл терялся. Переносим на вторую строку и выравниваем текст слева. */
+  white-space: normal;
+  text-align: left;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.oans-chip:hover { border-color: var(--orc-accent-line); color: var(--orc-accent-2); }
+
+/* Служебные подписи (легенда источников, след ответа) были почти чёрными:
+   контраст ниже 3:1 на тёмном фоне. Поднимаем до читаемого dim-уровня. */
+.oans-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--orc-text-dim);
+}
+.oans-facts-toggle { color: var(--orc-text-dim); }
+
+@media (prefers-reduced-motion: reduce) {
+  .oans-action, .oans-icon-btn { transition: none; }
+}

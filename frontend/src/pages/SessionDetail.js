@@ -1,6 +1,6 @@
 import React, { Suspense, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, BarChart3, CheckCircle2, Clock3, Dumbbell, Flame, Loader2, Sparkles, Target, XCircle } from "lucide-react";
+import { ArrowLeft, BarChart3, CheckCircle2, Clock3, Dumbbell, Flame, Loader2, Sparkles, Target, XCircle } from "@/lib/tabler-icons";
 import { useUser } from "@/context/UserContext";
 import { getSession, getSessionMuscleMap } from "@/api";
 import { useBackButton } from "@/hooks/useTelegramUI";
@@ -140,7 +140,7 @@ export default function SessionDetail() {
           </div>
           {trained.length ? <div className="session-muscle-list">{trained.slice(0, 6).map(([key, value]) => { const intensity = Math.round(Number(value?.load_0_1 ?? value?.intensity_0_1 ?? 0) * 100); return <div className="session-muscle-row" key={key}><span><i style={{ opacity: Math.max(.35, intensity / 100) }} />{muscleLabel(key)}</span><b>{value?.sets || value?.working_sets || 0} подх.</b><em>{intensity}%</em></div>; })}</div> : null}
         </section>
-        <section className="session-exercises-card"><div className="session-section-head"><div><span className="session-kicker">ФАКТ</span><h2>Что сделали</h2></div></div><div className="session-exercise-list">{exercises.map((exercise) => { const done = exercise.status === "done"; const logs = (exercise.set_logs || []).filter((l) => l.done); return <div className="session-exercise-row" key={exercise.order}><span className={done ? "done" : "skipped"}>{done ? <CheckCircle2 size={16} /> : <XCircle size={16} />}</span><div><b>{exercise.exercise_name || "Упражнение"}</b><small>{done ? `${logs.length || exercise.sets_scheme?.length || 0} подходов · ${Math.round(exercise.tonnage || 0)} кг` : "Пропущено"}</small></div></div>; })}</div></section>
+        <section className="session-exercises-card"><div className="session-section-head"><div><span className="session-kicker">ФАКТ</span><h2>Что сделали</h2></div></div><div className="session-exercise-list">{exercises.map((exercise) => { const done = exercise.status === "done"; const logs = (exercise.set_logs || []).filter((l) => l.done); return <div className="session-exercise-row" key={exercise.order}><span className={done ? "done" : "skipped"}>{done ? <CheckCircle2 size={16} /> : <XCircle size={16} />}</span><div><b>{exercise.exercise_name || "Упражнение"}</b><small>{done ? `${logs.length || exercise.sets_scheme?.length || 0} подходов · ${Math.round(exercise.tonnage || 0)} кг` : "Пропущено"}</small>{exercise.comment ? <small className="session-ex-comment">{exercise.comment}</small> : null}</div></div>; })}</div></section>
         {load?.summary ? <p className="session-ai-note"><Sparkles size={15} /> {load.summary}</p> : null}
       </main>
     </div>

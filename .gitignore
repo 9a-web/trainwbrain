@@ -102,3 +102,24 @@ null
 .screenshots/
 test_reports/
 
+
+# Посторонние материалы (не относятся к продукту TrainWithBrain):
+# презентации/документы на другие темы и тяжёлое видео. Без этого публичный
+# репозиторий раздувается на ~40 МБ чужого контента.
+doc/kazan/
+doc/neuro/
+doc/rudn/
+doc/twb-short.mp4
+doc/index.html.bak-*
+
+# Секреты Codex/OpenAI и прокси-креды. НИКОГДА не коммитить:
+# содержат живые OAuth-токены, пароль веб-доступа и логин:пароль прокси.
+backend/.codex/
+backend/codex_web.json
+.codex/
+
+# Секреты Codex/OpenAI и прокси-креды. НИКОГДА не коммитить:
+# содержат живые OAuth-токены, пароль веб-доступа и логин:пароль прокси.
+backend/.codex/
+backend/codex_web.json
+.codex/

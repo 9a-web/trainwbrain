@@ -43,5 +43,102 @@
     <body>
         <noscript>You need to enable JavaScript to run this app.</noscript>
         <div id="root"></div>
+
+        <!-- Аварийный экран загрузки: если основной бандл не загрузился
+             (404 после деплоя, старый кэш, сбой сети), пользователь увидит
+             понятное сообщение и кнопку сброса кэша вместо белого экрана. -->
+        <style>
+            html, body, #root { background: #1C1C1C; }
+            .twb-boot-error {
+                min-height: 100vh; display: flex; align-items: center;
+                justify-content: center; padding: 24px; box-sizing: border-box;
+                color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+            }
+            .twb-boot-card { max-width: 340px; text-align: center; }
+            .twb-boot-title { font-size: 19px; font-weight: 700; margin: 0 0 8px; }
+            .twb-boot-text { font-size: 14px; line-height: 1.5; color: rgba(255,255,255,.6); margin: 0 0 18px; }
+            .twb-boot-btn {
+                border: 0; border-radius: 12px; padding: 12px 18px; font-size: 15px;
+                font-weight: 700; cursor: pointer; color: #1c1c1c;
+                background: linear-gradient(-20deg, #FF8A24, #FFD24A);
+            }
+        </style>
+        <script>
+            (function () {
+                var shown = false;
+
+                function hardReset() {
+                    var jobs = [];
+                    try {
+                        if (window.caches && caches.keys) {
+                            jobs.push(caches.keys().then(function (keys) {
+                                return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                            }));
+                        }
+                    } catch (e) { /* no-op */ }
+                    try {
+                        if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+                            jobs.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
+                                return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                            }));
+                        }
+                    } catch (e) { /* no-op */ }
+                    Promise.all(jobs).catch(function () {}).then(function () {
+                        window.location.reload();
+                    });
+                }
+
+                function bootError(detail) {
+                    if (shown || window.__TWB_BOOTED) return;
+                    var root = document.getElementById("root");
+                    if (!root) return;
+
+                    // Старый index.html сослался на удалённый main.<hash>.js.
+                    // Один раз пробуем сами: чистим кэш и перезагружаемся.
+                    // Флаг в sessionStorage не даёт уйти в бесконечный цикл.
+                    if (detail === "Не загрузился файл приложения" &&
+                            navigator.onLine !== false) {
+                        try {
+                            if (!sessionStorage.getItem("twb_boot_retry")) {
+                                sessionStorage.setItem("twb_boot_retry", "1");
+                                hardReset();
+                                return;
+                            }
+                        } catch (e) { /* no-op */ }
+                    }
+
+                    shown = true;
+                    root.innerHTML =
+                        '<div class="twb-boot-error"><div class="twb-boot-card">' +
+                        '<p class="twb-boot-title">Не удалось загрузить приложение</p>' +
+                        '<p class="twb-boot-text">Похоже, в кэше осталась старая версия. ' +
+                        'Нажмите кнопку — она очистит кэш и откроет свежую сборку.' +
+                        (detail ? '<br><br><span style="font-size:12px;opacity:.5">' +
+                            String(detail).slice(0, 180) + "</span>" : "") +
+                        '</p><button class="twb-boot-btn" id="twb-boot-reset">Обновить</button>' +
+                        "</div></div>";
+                    document.getElementById("twb-boot-reset").onclick = hardReset;
+                }
+
+                window.__TWB_BOOT_ERROR = bootError;
+                window.addEventListener("error", function (e) {
+                    if (e && e.target && e.target.tagName === "SCRIPT" && !window.__TWB_BOOTED) {
+                        // Telegram SDK грузится с чужого домена и может быть
+                        // недоступен — это не повод показывать ошибку загрузки.
+                        var src = e.target.src || "";
+                        if (src.indexOf(window.location.origin + "/static/") !== 0) return;
+                        bootError("Не загрузился файл приложения");
+                    }
+                }, true);
+                // 20s: холодный старт на слабом мобильном интернете не должен
+                // показывать ошибку, если приложение ещё реально загружается.
+                window.setTimeout(function () {
+                    if (!window.__TWB_BOOTED) bootError("");
+                }, 20000);
+                window.addEventListener("twb:booted", function () {
+                    try { sessionStorage.removeItem("twb_boot_retry"); } catch (e) { /* no-op */ }
+                });
+            })();
+        </script>
     </body>
 </html>

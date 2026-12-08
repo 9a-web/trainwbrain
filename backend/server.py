@@ -3,6 +3,7 @@ from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
+from zoneinfo import ZoneInfo
 import io
 import asyncio
 import time
@@ -13,7 +14,7 @@ import json
 import secrets
 import difflib
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import field_validator, BaseModel, Field, ConfigDict
 from typing import List, Optional
 import uuid
 from datetime import datetime, timezone, date, timedelta
@@ -24,24 +25,34 @@ from pymongo.errors import DuplicateKeyError
 from pymongo.errors import DuplicateKeyError
 
 from models import (
-    Exercise, ExerciseCreate,
+    Exercise, ExerciseCreate, ExerciseUpdate,
     ProgramTemplate, ProgramTemplateCreate, ProgramTemplateUpdate,
     Plan, PlanCreate,
     WorkoutSession, SessionStartReq,
     CoachLink,
     PlanDayMark, DaySkipReq, DayRescheduleReq, DayMarkReq, UserSettingsReq,
     DiaryExerciseIn, DiarySessionCreate, DiarySessionUpdate, DiaryProfileUpdate,
-    DiaryParseReq, DiaryChatReq, DiaryNextReq,
+    DiaryParseReq, DiaryChatReq, DiaryNextReq, AutoPlanReq,
+    CalibrationPoint, CalibrationStartReq, CalibrationAttemptReq,
     InviteCreateReq, InviteRedeemReq, InviteCode,
     PermissionsUpdateReq, AccessTierReq, RoleReq,
     CardioSession, CardioCreateReq, CardioPhotoReq,
     CARDIO_TYPES, CARDIO_INTENSITIES, CARDIO_SOURCES,
+    NoteImportTextReq, NoteImportWorkout, NoteImportDraftUpdate,
+    NoteImportTarget, NoteImportApplyReq, CoachClientCreateReq,
 )
+from collections import OrderedDict
+
 import muscle_engine
+import note_import
+import exercise_names
+import oracle  # ИИ-Оракул: ответы по фактическим данным приложения
+import oracle_chat  # ИИ-Оракул 2.0: многоходовой чат и агенты с инструментами
+import codex_web  # /api/gpt/*: веб-интерфейс Codex (ключ ChatGPT Plus, прокси США)
 from seed import (
     seed_builtins, ensure_indexes, ensure_phase1_backfill,
     group_letters, muscle_letter, percent_of, scheme_tonnage,
-    MUSCLE_CANON, MUSCLE_VIEWS, normalize_muscle_weights,
+    MUSCLE_CANON, MUSCLE_CANON_MAP, MUSCLE_VIEWS, normalize_muscle_weights,
 )
 from auth import (
     RegisterReq, LoginReq, TelegramAuthReq, GoogleSessionReq, GoogleOAuthReq,
@@ -327,6 +338,8 @@ def _user_brief(u: Optional[dict]) -> Optional[dict]:
         "picture": u.get("picture"),
         "roles": u.get("roles") or ["athlete"],
         "active_mode": u.get("active_mode") or "athlete",
+        # Клиент, созданный тренером до регистрации (история уже загружена).
+        "pending_activation": bool(u.get("pending_client")),
     }
 
 
@@ -794,15 +807,239 @@ async def list_exercises(query: Optional[str] = None, muscle: Optional[str] = No
     return docs
 
 
+# --- Конструктор упражнения -------------------------------------------------
+# Тренер создаёт упражнение осознанно: название, мышцы, снаряжение, синонимы и
+# (опционально) привязка к базовому движению как вариации. Здесь же защита от
+# дублей: «отведение в кроссовере» и «отведение голени назад в кроссовере» —
+# одно упражнение, а «сгибание голени лёжа в паузу» — отдельная вариация.
+
+EXERCISE_MAX_ALIASES = 12
+EXERCISE_MAX_ALIAS_LEN = 120
+EXERCISE_MAX_DESCRIPTION = 600
+EXERCISE_WEIGHT_TYPES = ("kg", "bodyweight", "band", "machine_stack", "assisted")
+EXERCISE_CATEGORIES = ("compound", "isolation", "cardio", "mobility")
+
+
+def _clean_aliases(raw, name: str = "") -> list:
+    """Синонимы без дублей, без самого названия и без мусора."""
+    out = []
+    seen = {exercise_names.normalize_name(name)} if name else set()
+    for item in list(raw or [])[:EXERCISE_MAX_ALIASES * 2]:
+        alias = str(item or "").strip()[:EXERCISE_MAX_ALIAS_LEN]
+        key = exercise_names.normalize_name(alias)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(alias)
+        if len(out) >= EXERCISE_MAX_ALIASES:
+            break
+    return out
+
+
+def _clean_exercise_name(raw) -> str:
+    name = str(raw or "").strip()
+    name = re.sub(r"\s{2,}", " ", name)[:120]
+    if len(name) < 3:
+        raise HTTPException(status_code=400,
+                            detail="Название упражнения — минимум 3 символа")
+    return name
+
+
+def _clean_muscle_groups(raw) -> list:
+    """Только канонические ключи карты мышц (legacy-ключи тоже принимаем)."""
+    out = []
+    for item in list(raw or [])[:8]:
+        key = str(item or "").strip().lower()
+        if key in MUSCLE_CANON_MAP and key not in out:
+            out.append(key)
+    return out
+
+
+async def _unique_exercise_slug(base: str, owner: int) -> str:
+    """Свободный slug для упражнения: «zhim-lezha», при занятости — «-2», «-3»."""
+    root = exercise_names.slugify(base, fallback="exercise")[:50]
+    candidate = root
+    n = 1
+    while await db.exercises.find_one({"slug": candidate, "owner_telegram_id": owner},
+                                      {"_id": 1}):
+        n += 1
+        candidate = f"{root}-{n}"[:60]
+    return candidate
+
+
+async def _exercise_duplicates(name: str, owner: int, exclude_id: Optional[str] = None) -> list:
+    """Похожие упражнения из доступного тренеру каталога (для предупреждения).
+
+    Возвращает ``[{id, slug, name, score, verdict, reason}]``: verdict=``same``
+    означает «это, скорее всего, дубль», ``variation`` — «вариация, можно
+    оставить отдельно».
+    """
+    catalog = await _diary_catalog_list(owner)
+    if exclude_id:
+        catalog = [ex for ex in catalog if ex.get("id") != exclude_id]
+    index = exercise_names.build_alias_index(catalog)
+    return exercise_names.find_similar(name, catalog, index=index, limit=6)
+
+
+@api_router.get("/exercises/similar")
+async def exercises_similar(name: str = Query(..., min_length=2, max_length=120),
+                            exclude_id: Optional[str] = None,
+                            current: dict = Depends(get_current_user)):
+    """Подсказки конструктора: «вы уже тренируете это упражнение вот так».
+
+    Тренер видит перед сохранением и дубли (verdict=same), и вариации
+    (verdict=variation) — решение остаётся за ним.
+    """
+    return {"name": name, "matches": await _exercise_duplicates(
+        name, current["telegram_id"], exclude_id)}
+
+
 @api_router.post("/exercises", response_model=Exercise)
-async def create_exercise(payload: ExerciseCreate, current: dict = Depends(get_current_user)):
-    payload.owner_telegram_id = current["telegram_id"]
-    ex = Exercise(**payload.model_dump(), is_builtin=False)
+async def create_exercise(payload: ExerciseCreate, force: bool = False,
+                          current: dict = Depends(get_current_user)):
+    """Создать упражнение. ``force=true`` — сохранить, несмотря на похожее имя."""
+    owner = current["telegram_id"]
+    name = _clean_exercise_name(payload.name)
+    duplicates = await _exercise_duplicates(name, owner)
+    # Полный дубль названия не даём создать даже с force: это гарантированная
+    # путаница в истории. Вариации и «почти совпадения» — на усмотрение тренера.
+    exact = next((d for d in duplicates if d.get("verdict") == exercise_names.SAME
+                  and d.get("score", 0) >= 0.97), None)
+    if exact and not force:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Похожее упражнение уже есть: «{exact['name']}». "
+                   "Выберите его из справочника или сохраните как отдельное.")
+    parent_slug = (payload.parent_slug or "").strip() or None
+    if parent_slug:
+        if not await db.exercises.find_one({"slug": parent_slug}, {"_id": 1}):
+            raise HTTPException(status_code=400, detail="Базовое упражнение не найдено")
+    payload.owner_telegram_id = owner
+    weight_type = (payload.weight_type or "").strip().lower() or None
+    if weight_type and weight_type not in EXERCISE_WEIGHT_TYPES:
+        weight_type = None
+    category = (payload.category or "").strip().lower() or None
+    if category and category not in EXERCISE_CATEGORIES:
+        category = None
+    slug = await _unique_exercise_slug(name, owner)
+    now = datetime.now(timezone.utc).isoformat()
+    fields = payload.model_dump(exclude={"aliases", "weight_type", "category",
+                                        "description", "created_by_constructor"})
+    fields.update({
+        "name": name,
+        "slug": slug,
+        "aliases": _clean_aliases(payload.aliases, name),
+        "weight_type": weight_type or (
+            "bodyweight" if (payload.equipment or "").strip().lower() == "bodyweight"
+            else "kg"),
+        "category": category,
+        "description": (payload.description or "").strip()[:EXERCISE_MAX_DESCRIPTION] or None,
+        "created_by_constructor": True,
+        "is_builtin": False,
+    })
+    ex = Exercise(**fields)
     doc = ex.model_dump()
-    doc["created_at"] = doc["created_at"].isoformat()
+    doc["created_at"] = now
+    doc["updated_at"] = now
     await db.exercises.insert_one(doc)
-    logger.info(f"Custom exercise created: {ex.name} (owner={ex.owner_telegram_id})")
+    logger.info(f"Custom exercise created: {ex.name} slug={slug} (owner={owner})")
     return ex
+
+
+@api_router.patch("/exercises/{exercise_id}", response_model=Exercise)
+async def update_exercise(exercise_id: str, payload: ExerciseUpdate,
+                          current: dict = Depends(get_current_user)):
+    """Правка упражнения из конструктора. Встроенные упражнения неизменяемы."""
+    owner = current["telegram_id"]
+    existing = await db.exercises.find_one({"id": exercise_id}, {"_id": 0})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Упражнение не найдено")
+    if existing.get("is_builtin") or existing.get("owner_telegram_id") != owner:
+        raise HTTPException(status_code=403,
+                            detail="Можно менять только свои упражнения")
+    patch = {}
+    if payload.name is not None:
+        name = _clean_exercise_name(payload.name)
+        dup = await _exercise_duplicates(name, owner, exclude_id=exercise_id)
+        exact = next((d for d in dup if d.get("verdict") == exercise_names.SAME
+                      and d.get("score", 0) >= 0.97), None)
+        if exact:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Похожее упражнение уже есть: «{exact['name']}»")
+        patch["name"] = name
+        # Slug не меняем: на него ссылаются статистика и история. Синоним
+        # старого названия сохраняем, чтобы прошлые записи остались связанными.
+        old_name = (existing.get("name") or "").strip()
+        if old_name and exercise_names.normalize_name(old_name) != exercise_names.normalize_name(name):
+            aliases = list(existing.get("aliases") or [])
+            aliases.append(old_name)
+            patch["aliases"] = _clean_aliases(aliases, name)
+    if payload.muscle_groups is not None:
+        patch["muscle_groups"] = _clean_muscle_groups(payload.muscle_groups)
+    if payload.secondary_groups is not None:
+        patch["secondary_groups"] = _clean_muscle_groups(payload.secondary_groups)
+    if payload.equipment is not None:
+        patch["equipment"] = (payload.equipment or "").strip().lower()[:40] or None
+    if payload.category is not None:
+        category = (payload.category or "").strip().lower()
+        patch["category"] = category if category in EXERCISE_CATEGORIES else None
+    if payload.weight_type is not None:
+        weight_type = (payload.weight_type or "").strip().lower()
+        patch["weight_type"] = weight_type if weight_type in EXERCISE_WEIGHT_TYPES else None
+    if payload.aliases is not None:
+        patch["aliases"] = _clean_aliases(payload.aliases, patch.get("name") or existing.get("name"))
+    if payload.parent_slug is not None:
+        parent_slug = (payload.parent_slug or "").strip() or None
+        if parent_slug:
+            parent = await db.exercises.find_one({"slug": parent_slug}, {"_id": 0})
+            if not parent:
+                raise HTTPException(status_code=400, detail="Базовое упражнение не найдено")
+            if parent.get("id") == exercise_id:
+                raise HTTPException(status_code=400,
+                                    detail="Упражнение не может быть вариацией самого себя")
+        patch["parent_slug"] = parent_slug
+    if payload.variation_label is not None:
+        patch["variation_label"] = (payload.variation_label or "").strip()[:40] or None
+    if payload.description is not None:
+        patch["description"] = (payload.description or "").strip()[:EXERCISE_MAX_DESCRIPTION] or None
+    if not patch:
+        return existing
+    patch["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.exercises.update_one({"id": exercise_id}, {"$set": patch})
+    doc = await db.exercises.find_one({"id": exercise_id}, {"_id": 0})
+    logger.info(f"Exercise updated: {exercise_id} fields={sorted(patch)}")
+    return doc
+
+
+@api_router.delete("/exercises/{exercise_id}")
+async def delete_exercise(exercise_id: str, current: dict = Depends(get_current_user)):
+    """Удалить своё упражнение. Встроенные и чужие — нельзя.
+
+    Если упражнение уже используется в истории, оно НЕ удаляется: иначе
+    статистика потеряет привязку. Тренеру возвращается 409 с количеством
+    записей — пусть решит, архивировать или оставить.
+    """
+    owner = current["telegram_id"]
+    existing = await db.exercises.find_one({"id": exercise_id}, {"_id": 0})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Упражнение не найдено")
+    if existing.get("is_builtin") or existing.get("owner_telegram_id") != owner:
+        raise HTTPException(status_code=403,
+                            detail="Можно удалять только свои упражнения")
+    slug = existing.get("slug")
+    used = 0
+    if slug:
+        used = await db.workout_sessions.count_documents(
+            {"exercises.exercise_slug": slug})
+    if used:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Упражнение используется в {used} тренировк(ах) — удаление "
+                   "сломает историю. Переименуйте его или оставьте как есть.")
+    await db.exercises.delete_one({"id": exercise_id})
+    logger.info(f"Exercise deleted: {exercise_id} ({existing.get('name')})")
+    return {"deleted": True, "id": exercise_id}
 
 
 # ---- Шаблоны программ (библиотека / конструктор / импорт / шаринг) ----
@@ -1259,13 +1496,18 @@ async def create_plan(payload: PlanCreate, current: dict = Depends(get_current_u
             {"$set": {"status": "completed", "updated_at": now_iso}},
         )
 
+    # Дата старта по умолчанию — день публикации. Без неё автопрокрутка недель
+    # (`_effective_plan_week`) не работает: план навсегда остаётся на неделе 1
+    # (так и было: start_date заполнен у 1 плана из 27).
+    start_date = payload.start_date or (now_iso[:10] if status == "active" else None)
+
     plan = Plan(
         athlete_telegram_id=payload.athlete_telegram_id,
         coach_telegram_id=payload.coach_telegram_id,
         source_template_id=source_template_id,
         name=name or "Мой план",
         status=status,
-        start_date=payload.start_date,
+        start_date=start_date,
         weeks=weeks,
         one_rep_max=one_rep_max,
         maxes=maxes,
@@ -1306,6 +1548,9 @@ async def get_active_plan(telegram_id: int, current: dict = Depends(get_current_
     if doc.get("visibility") == "draft":
         doc["weeks"] = []
         return doc
+    # Неделя считается по календарю от start_date: иначе план «стоит» на
+    # неделе 1, сколько бы времени ни прошло (так было у всех 27 планов).
+    doc["current_week"] = _effective_plan_week(doc)
     # Опубликованный план: скрываем содержимое ещё не открытых недель (B3),
     # сохраняя сами недели (с флагом published) для корректной навигации.
     for w in doc.get("weeks", []) or []:
@@ -1355,7 +1600,7 @@ def _plan_public_snapshot(plan: dict) -> dict:
     return {
         "id": plan.get("id"),
         "name": plan.get("name"),
-        "current_week": plan.get("current_week", 1),
+        "current_week": _effective_plan_week(plan),
         "training_days": plan.get("training_days", []),
         "weeks": plan.get("weeks", []),
     }
@@ -1554,6 +1799,60 @@ async def coach_unlink(payload: CoachUnlinkReq, current: dict = Depends(get_curr
     return {"ok": True}
 
 
+@api_router.post("/coach/{coach_id}/clients/{athlete_id}/unlink")
+async def coach_unlink_client(coach_id: int, athlete_id: int,
+                              current: dict = Depends(get_current_user)):
+    """Тренер отвязывает клиента (закрывает сотрудничество).
+
+    Зачем отдельный эндпоинт: существующий `POST /coach/unlink` вызывает только
+    сам атлет — там проверка `payload.athlete_telegram_id != current.telegram_id`
+    даёт 403 всем остальным. Из-за этого при уходе клиента («исчез», закончил
+    оплачивать) тренер не мог убрать его из списка активных: запись висела
+    вечно. Теперь у тренера есть зеркальное право расторгнуть связь.
+
+    Что происходит при отвязке:
+      * связь переводится в `revoked` (история тренировок сохраняется);
+      * `users.coach_telegram_id` очищается;
+      * права пересчитываются: бывший подопечный больше не может опираться на
+        ограничения coach_managed, поэтому получает дефолт самостоятельного
+        атлета. Это ВАЖНО: иначе он остался бы с `log_strength=false` без
+        тренера, который за него заполняет, — то есть не смог бы тренироваться.
+    """
+    if current["telegram_id"] != coach_id:
+        raise HTTPException(status_code=403, detail="Действовать можно только от своего имени")
+    if not (_has_role(current, "coach") or _has_role(current, "admin")):
+        raise HTTPException(status_code=403, detail="Требуется роль тренера")
+    if not await _is_coach_of(coach_id, athlete_id):
+        raise HTTPException(status_code=404, detail="Клиент не привязан к вам")
+
+    now = datetime.now(timezone.utc).isoformat()
+    await db.coach_links.update_one(
+        {"coach_telegram_id": coach_id, "athlete_telegram_id": athlete_id},
+        {"$set": {"status": "revoked", "revoked_at": now, "updated_at": now}},
+    )
+
+    athlete = await db.users.find_one({"telegram_id": athlete_id}, {"_id": 0})
+    upd = {"coach_telegram_id": None, "updated_at": now}
+    if athlete:
+        # Права coach_managed без тренера сделали бы клиента беспомощным:
+        # снимаем ограничения, оставляя явные админ-оверрайды нетронутыми.
+        upd["access_tier"] = "standalone"
+        upd["permissions"] = _default_permissions("standalone")
+        # Черновик плана от тренера больше не актуален.
+        await db.plans.update_many(
+            {"athlete_telegram_id": athlete_id, "status": "draft"},
+            {"$set": {"status": "archived", "archived_at": now}},
+        )
+    await db.users.update_one({"telegram_id": athlete_id}, {"$set": upd})
+
+    await _rt_plan(None, "coach.unlinked", {"athlete_telegram_id": athlete_id,
+                                            "coach_telegram_id": coach_id})
+    await _notify_user(athlete_id, "coach.unlinked",
+                       {"coach_telegram_id": coach_id})
+    logger.info(f"Coach {coach_id} unlinked client {athlete_id}")
+    return {"ok": True, "athlete_telegram_id": athlete_id}
+
+
 @api_router.get("/athlete/{telegram_id}/coach")
 async def athlete_coach(telegram_id: int, current: dict = Depends(get_current_user)):
     """Текущий тренер спортсмена (или null)."""
@@ -1623,6 +1922,16 @@ async def coach_clients(telegram_id: int, current: dict = Depends(get_current_us
     ]):
         last_by_athlete[row["_id"]] = row.get("finished_at")
 
+    # Именные коды «карманных» клиентов: показываем тренеру код прямо в карточке,
+    # чтобы он мог передать его клиенту (и не искать в списке инвайтов).
+    pending_invites = {}
+    async for inv in db.invite_codes.find(
+        {"target_athlete_telegram_id": {"$in": athlete_ids}, "status": "active"},
+        {"_id": 0, "code": 1, "expires_at": 1, "target_athlete_telegram_id": 1,
+         "claimed_by_telegram_id": 1, "preset": 1},
+    ):
+        pending_invites.setdefault(inv["target_athlete_telegram_id"], inv)
+
     clients = []
     for link in links:
         a_id = link["athlete_telegram_id"]
@@ -1641,6 +1950,8 @@ async def coach_clients(telegram_id: int, current: dict = Depends(get_current_us
             "active_session_id": active_session["id"] if active_session else None,
             "last_workout_at": last_by_athlete.get(a_id),
             "linked_at": link.get("created_at"),
+            "pending_activation": bool((users_by_id.get(a_id) or {}).get("pending_client")),
+            "invite": pending_invites.get(a_id),
         })
     return {"coach_telegram_id": telegram_id, "clients": clients}
 
@@ -1672,7 +1983,9 @@ async def _assert_can_read_stats(current: dict, athlete_tgid: int, perm_key: Opt
     if tgid == athlete_tgid:
         if perm_key:
             caps = _get_capabilities(current)
-            if caps.get("onboarded") and not caps.get("permissions", {}).get(perm_key, False):
+            # Без условия на `onboarded`: право на чтение — это запрет, а не
+            # подсказка UI. Иначе неначатый пользователь видел бы закрытые модули.
+            if not caps.get("permissions", {}).get(perm_key, False):
                 raise HTTPException(status_code=403, detail="Просмотр кардио недоступен: обратитесь к администратору")
         return
     if await _is_coach_of(tgid, athlete_tgid):
@@ -1692,6 +2005,31 @@ async def _assert_can_edit_plan(current: dict, plan: dict):
     if await _is_coach_of(tgid, athlete):
         return
     raise HTTPException(status_code=403, detail="Недостаточно прав для изменения этого плана")
+
+
+async def _assert_can_manage_plan(current: dict, plan: dict):
+    """Изменение СТРУКТУРЫ плана (дни, упражнения, недели, публикация).
+
+    `_assert_can_edit_plan` намеренно пускает владельца-атлета безусловно: он
+    должен уметь листать недели, отмечать пропуск и перенос. Но переписывать
+    саму программу managed-клиенту нельзя — по `_default_permissions` право
+    `manage_plan` у coach_managed/traincee выключено, а тренер рассчитывает,
+    что план останется тем, что он назначил.
+
+    Тренер и админ проходят всегда (они и есть авторы плана).
+    """
+    tgid = (current or {}).get("telegram_id")
+    if tgid != plan.get("athlete_telegram_id"):
+        return  # тренер/админ — проверяется отдельно через _assert_can_edit_plan
+    if _has_role(current, "coach") or _has_role(current, "admin"):
+        return
+    caps = _get_capabilities(current)
+    if not caps["permissions"].get("manage_plan", False):
+        raise HTTPException(
+            status_code=403,
+            detail="План ведёт ваш тренер: изменить структуру нельзя. "
+                   "Доступны отметки о выполнении, пропуск и перенос дня.",
+        )
 
 
 async def _assert_session_read(current: dict, session: dict):
@@ -1755,29 +2093,98 @@ async def coach_client_plan(telegram_id: int, athlete_id: int,
 @api_router.get("/coach/{telegram_id}/clients/{athlete_id}/session")
 async def coach_client_session(telegram_id: int, athlete_id: int,
                                current: dict = Depends(get_current_user)):
-    """Живая (или последняя) тренировка подопочного для экрана наблюдения тренера.
+    """Живая (или последняя) тренировка подопечного для экрана наблюдения тренера.
 
-    Возвращает текущую активную (in_progress) сессию, либо последнюю сессию за
-    сегодня. Если активной/сегодняшней сессии нет — `null` (тренировка не идёт).
+    Возвращает текущую активную (in_progress) сессию по плану, либо последнюю
+    сессию за сегодня. Дневниковые записи (mode="diary") здесь намеренно не
+    отдаются: у них свой экран и свои эндпоинты (`.../diary/active`), а
+    план-сессия и дневник заполняются разными путями. Если активной/сегодняшней
+    сессии нет — `null` (тренировка не идёт).
     Coach-gated: 403, если тренер не привязан к спортсмену.
     """
     if current["telegram_id"] != telegram_id:
         raise HTTPException(status_code=403, detail="Доступ от имени другого тренера запрещён")
     _assert_coach_mode(current)
+    await _get_user_or_404(athlete_id)
     await _assert_coach_of(telegram_id, athlete_id)
+    plan_only = {"athlete_telegram_id": athlete_id, "mode": {"$ne": "diary"}}
     s = await db.workout_sessions.find_one(
-        {"athlete_telegram_id": athlete_id, "status": "in_progress"},
+        {**plan_only, "status": "in_progress"},
         {"_id": 0}, sort=[("created_at", -1)],
     )
     if not s:
-        today = datetime.now(timezone.utc).date().isoformat()
+        # date пишет клиент в локальной таймзоне — берём окно в 2 дня, чтобы
+        # «сегодняшняя» тренировка не терялась из-за разницы UTC/локального дня.
+        since = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
         s = await db.workout_sessions.find_one(
-            {"athlete_telegram_id": athlete_id, "date": today},
-            {"_id": 0}, sort=[("created_at", -1)],
+            {**plan_only, "date": {"$gte": since}},
+            {"_id": 0}, sort=[("date", -1), ("created_at", -1)],
         )
     if not s:
         return None
     return _serialize_session(s)
+
+
+class ClientAccessReq(BaseModel):
+    """Режим заполнения силовых у клиента: сам клиент или тренер за него."""
+    model_config = ConfigDict(extra="forbid")
+    log_strength: bool = Field(..., strict=True)
+
+
+def _client_access_view(athlete: dict) -> dict:
+    """Бриф клиента + итоговые права (для тумблера «заполняет сам/тренер»)."""
+    caps = _get_capabilities(athlete)
+    return {
+        "athlete": _user_brief(athlete),
+        "access_tier": caps["access_tier"],
+        "permissions": caps["permissions"],
+    }
+
+
+@api_router.get("/coach/{coach_id}/clients/{athlete_id}/access")
+async def coach_client_access(coach_id: int, athlete_id: int,
+                              current: dict = Depends(get_current_user)):
+    """Текущий режим заполнения тренировок клиента (log_strength).
+
+    Coach-gated: только сам тренер и только для своего подопечного (иначе 403).
+    """
+    _assert_coach_self(current, coach_id)
+    await _assert_coach_of(coach_id, athlete_id)
+    athlete = await _get_user_or_404(athlete_id)
+    return _client_access_view(athlete)
+
+
+@api_router.patch("/coach/{coach_id}/clients/{athlete_id}/access")
+async def coach_update_client_access(coach_id: int, athlete_id: int,
+                                     payload: ClientAccessReq,
+                                     current: dict = Depends(get_current_user)):
+    """Переключить, кто заполняет силовые клиенту: сам клиент или тренер.
+
+    Меняется ровно одно право — ``log_strength``; access_tier не трогаем:
+    «онлайн-клиент» остаётся coach_managed (план по-прежнему ведёт тренер),
+    а офлайн-клиент — с log_strength=false в пресете traincee. Админ-оверрайды
+    остальных прав сохраняются: в users.permissions пишем существующий
+    оверрайд-набор, смердженный с новым log_strength.
+    """
+    _assert_coach_self(current, coach_id)
+    await _assert_coach_of(coach_id, athlete_id)
+    athlete = await _get_user_or_404(athlete_id)
+    overrides = _merge_permission_overrides(
+        athlete.get("permissions"), {"log_strength": bool(payload.log_strength)}
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await db.users.update_one(
+        {"telegram_id": athlete_id},
+        {"$set": {
+            "permissions": overrides,
+            "permissions_updated_by": coach_id,
+            "permissions_updated_at": now_iso,
+            "updated_at": now_iso,
+        }},
+    )
+    fresh = await _get_user_or_404(athlete_id)
+    logger.info(f"Coach {coach_id} set log_strength={payload.log_strength} for client {athlete_id}")
+    return _client_access_view(fresh)
 
 
 # ===========================================================================
@@ -1798,19 +2205,21 @@ PERMISSION_KEYS = (
 ACCESS_TIERS = ("coach_managed", "standalone")
 ROLES_ALL = ("athlete", "coach", "admin")
 INVITE_KINDS = ("coach_client", "standalone", "coach")
-INVITE_PRESETS = ("traincee", "standalone", "custom")
+INVITE_PRESETS = ("traincee", "online_client", "standalone", "custom")
 
 
 def _default_permissions(access_tier: str) -> dict:
-    """Профиль прав по умолчанию для access_tier.
+    """Профиль прав по умолчанию для access_tier или клиентского пресета.
 
     traincee (coach_managed) — «физический подопечный»: силовые заполняет
     тренер (только просмотр), кардио/питание атлет ведёт сам.
+    online_client — «онлайн-клиент»: сам ведёт свои тренировки (в т.ч.
+    силовые), но ПЛАН остаётся у тренера (manage_plan/ai_programs = false).
     standalone — полное self-service.
     """
     if access_tier == "standalone":
         return {k: True for k in PERMISSION_KEYS}
-    return {
+    base = {
         "log_strength": False,
         "log_cardio": True,
         "log_nutrition": True,
@@ -1823,6 +2232,9 @@ def _default_permissions(access_tier: str) -> dict:
         "manage_plan": False,
         "ai_programs": False,
     }
+    if access_tier == "online_client":
+        base["log_strength"] = True
+    return base
 
 
 def _merge_permission_overrides(base: dict, overrides: Optional[dict]) -> dict:
@@ -1842,10 +2254,19 @@ def _resolve_access_tier(user: Optional[dict]) -> str:
     тренерам/админам — standalone, привязанным к тренеру — coach_managed)."""
     u = user or {}
     tier = u.get("access_tier")
-    if tier in ACCESS_TIERS:
-        return tier
     roles = u.get("roles") or []
-    if any(r in ("coach", "admin") for r in roles):
+    is_staff = any(r in ("coach", "admin") for r in roles)
+    if tier in ACCESS_TIERS:
+        # Явный access_tier имеет приоритет (это осознанное решение админа).
+        # Исключение — «сирота»: coach_managed без активного тренера. Тогда
+        # урезанные права бессмысленны (за клиента некому заполнять), и такой
+        # аккаунт остался бы частично заблокированным навсегда. Трактуем его
+        # как самостоятельного. Роли тренера/админа исключение не затрагивает.
+        if (tier == "coach_managed" and not u.get("coach_telegram_id")
+                and not is_staff):
+            return "standalone"
+        return tier
+    if is_staff:
         return "standalone"
     if u.get("coach_telegram_id"):
         return "coach_managed"
@@ -1857,7 +2278,16 @@ def _get_capabilities(user: Optional[dict]) -> dict:
     u = user or {}
     roles = sorted({*(u.get("roles") or []), "athlete"})
     tier = _resolve_access_tier(u)
-    perms = _merge_permission_overrides(_default_permissions(tier), u.get("permissions"))
+    # У «осиротевшего» coach_managed (тренера нет) сохранённые в БД оверрайды
+    # теряют смысл: ограничивать некому — за клиента никто не заполняет.
+    # Иначе аккаунт остаётся частично заблокированным навсегда: тренер ушёл,
+    # а log_strength/manage_plan так и остались false.
+    stored_overrides = u.get("permissions")
+    if (u.get("access_tier") == "coach_managed"
+            and not u.get("coach_telegram_id")
+            and not any(r in ("coach", "admin") for r in roles)):
+        stored_overrides = None
+    perms = _merge_permission_overrides(_default_permissions(tier), stored_overrides)
     onboarded = bool(u.get("onboarded_at")) or any(r in ("coach", "admin") for r in roles)
     active_mode = u.get("active_mode") or "athlete"
     if active_mode not in ("athlete", "coach", "client"):
@@ -1872,6 +2302,25 @@ def _get_capabilities(user: Optional[dict]) -> dict:
         "active_mode": active_mode,
         "client_preview": active_mode == "client",
     }
+
+
+def _assert_can_use_ai_programs(user: Optional[dict]) -> None:
+    """Право пользоваться ИИ-генерацией программ.
+
+    Право `ai_programs` было объявлено в PERMISSION_KEYS и выставлялось в
+    профилях прав, но НЕ проверялось ни на одном эндпоинте: managed-клиент с
+    выключенным `ai_programs` всё равно мог генерировать себе программы (а это
+    платные вызовы LLM и обход «плана от тренера»). Тренер и админ проходят
+    всегда — они и есть авторы программ.
+    """
+    if _has_role(user, "coach") or _has_role(user, "admin"):
+        return
+    caps = _get_capabilities(user)
+    if not caps["permissions"].get("ai_programs", False):
+        raise HTTPException(
+            status_code=403,
+            detail="Генерация программ недоступна: программу составляет ваш тренер",
+        )
 
 
 def _assert_admin(user: Optional[dict]) -> None:
@@ -1896,6 +2345,14 @@ def _assert_coach_mode(user: Optional[dict]) -> None:
             status_code=403,
             detail="Тренерские функции доступны только в режиме тренера",
         )
+
+
+def _is_coach_mode_soft(user: Optional[dict]) -> bool:
+    """Мягкая проверка «тренер ли это» — без исключения and без требования
+    активного режима coach (нужна только для подсказки контекста Оракулу,
+    не для авторизации)."""
+    u = user or {}
+    return bool("coach" in (u.get("roles") or []) or "admin" in (u.get("roles") or []))
 
 
 def _validate_invite_for_redeem(invite: Optional[dict], now: Optional[datetime] = None) -> dict:
@@ -1928,6 +2385,9 @@ def _invite_preset_permissions(preset: Optional[str], custom: Optional[dict],
     """Права, выдаваемые атлету при redeem: по пресету или custom-набору."""
     if preset == "standalone":
         return _default_permissions("standalone")
+    if preset == "online_client":
+        # Онлайн-клиент: логирует свои тренировки, план ведёт тренер.
+        return _merge_permission_overrides(_default_permissions("online_client"), custom)
     if preset == "custom":
         return _merge_permission_overrides(_default_permissions("coach_managed"), custom)
     # traincee / по умолчанию
@@ -1981,7 +2441,21 @@ async def check_invite(payload: InviteRedeemReq):
         "kind": invite.get("kind"),
         "preset": invite.get("preset"),
         "note": invite.get("note"),
+        "personal": bool(invite.get("target_athlete_telegram_id")),
+        "client_name": await _invite_client_name(invite),
     }
+
+
+async def _invite_client_name(invite: dict) -> Optional[str]:
+    """Имя клиента для экрана входа по именному коду (без раскрытия tgid)."""
+    src = invite.get("target_athlete_telegram_id")
+    if not src:
+        return None
+    u = await db.users.find_one({"telegram_id": int(src)},
+                                {"_id": 0, "first_name": 1, "last_name": 1})
+    if not u:
+        return None
+    return " ".join(x for x in (u.get("first_name"), u.get("last_name")) if x).strip() or None
 
 
 async def _get_user_or_404(telegram_id: int) -> dict:
@@ -1997,11 +2471,19 @@ def _has_role(user: Optional[dict], role: str) -> bool:
 
 def _assert_can_selffill_strength(user: Optional[dict], athlete_tgid: int) -> None:
     """Managed-атлет без права log_strength не заполняет силовую сам —
-    заполняет тренер (co-scribe / coach-led). Тренер и админ проходят всегда."""
+    заполняет тренер (co-scribe / coach-led). Тренер и админ проходят всегда.
+
+    ВАЖНО: проверка не должна зависеть от `onboarded`. Раньше условие было
+    `caps["onboarded"] and not perm`, из-за чего любой пользователь без
+    `onboarded_at` (например, placeholder-клиент до прохождения онбординга)
+    обходил ограничение через API: UI прятал кнопки, а бэкенд разрешал запись.
+    Права — это запрет, а не подсказка интерфейсу, поэтому проверяется только
+    само право.
+    """
     if (user or {}).get("telegram_id") != athlete_tgid:
         return
     caps = _get_capabilities(user)
-    if caps["onboarded"] and not caps["permissions"]["log_strength"]:
+    if not caps["permissions"]["log_strength"]:
         raise HTTPException(status_code=403, detail="Силовую заполняет ваш тренер")
 
 
@@ -2040,7 +2522,7 @@ async def create_invite(payload: InviteCreateReq, current: dict = Depends(get_cu
         assigned = None
 
     if preset not in INVITE_PRESETS:
-        raise HTTPException(status_code=400, detail="preset должен быть traincee, standalone или custom")
+        raise HTTPException(status_code=400, detail="preset должен быть traincee, online_client, standalone или custom")
     if payload.max_uses < 1 or payload.max_uses > 100:
         raise HTTPException(status_code=400, detail="max_uses должен быть от 1 до 100")
 
@@ -2105,9 +2587,130 @@ async def revoke_invite(invite_id: str, current: dict = Depends(get_current_user
     return {"ok": True, "status": "revoked"}
 
 
+async def _claim_placeholder_client(invite: dict, tgid: int, coach_tgid: int,
+                                    now_iso: str) -> dict:
+    """Переносит данные «карманного» клиента на реального зарегистрировавшегося.
+
+    Тренер может создать подопечного и импортировать ему историю ДО регистрации:
+    данные живут на placeholder-аккаунте (synthetic telegram_id, owned_by_coach).
+    Именной инвайт (`target_athlete_telegram_id`) привязывает этого клиента к
+    коду. При redeem данные переезжают на tgid, а placeholder удаляется.
+
+    Mongo standalone (без транзакций) → порядок идемпотентен:
+      1) документы коллекций переводятся по одному (update_many с фильтром по
+         старому id; повтор ничего не найдёт);
+      2) связи coach_links перепривязываются;
+      3) placeholder НЕ удаляется (чтобы сохранить аудит), а помечается
+         `pending_client: false` + `claimed_by_telegram_id`; данные уже
+         переехали, поэтому повторный redeem не застанет этот документ.
+    """
+    src = invite.get("target_athlete_telegram_id")
+    if not src or int(src) == int(tgid):
+        return {"claimed": False, "history_sessions": 0}
+    placeholder = await db.users.find_one(
+        {"telegram_id": int(src), "pending_client": True}, {"_id": 0})
+    if not placeholder:
+        return {"claimed": False, "history_sessions": 0}
+
+    # Все коллекции, где ключом владельца является telegram_id.
+    id_collections = (
+        ("workout_sessions", "athlete_telegram_id"),
+        ("diary_profile", "telegram_id"),
+        ("diary_profiles", "telegram_id"),
+        ("plans", "athlete_telegram_id"),
+        ("programs", "owner_telegram_id"),
+        ("cardio_sessions", "athlete_telegram_id"),
+        ("body_metrics", "athlete_telegram_id"),
+        ("nutrition_entries", "athlete_telegram_id"),
+        ("nutrition_profiles", "athlete_telegram_id"),
+        ("goals", "athlete_telegram_id"),
+        ("calibration_points", "athlete_telegram_id"),
+        ("diary_chats", "telegram_id"),
+        ("notification_settings", "user_telegram_id"),
+    )
+    moved = {}
+    for coll, key in id_collections:
+        try:
+            # unique-индекс diary_profile/nutrition_profiles: если у нового
+            # пользователя уже есть запись — оставляем её, дубль не создаём.
+            res = await db[coll].update_many({key: int(src)}, {"$set": {key: int(tgid)}})
+            moved[coll] = res.modified_count
+        except Exception as exc:
+            logger.warning(f"Claim {invite.get('code')}: skip {coll}: {exc}")
+            moved[coll] = 0
+
+    # plan_day_marks привязаны и к атлету, и к плану.
+    try:
+        await db.plan_day_marks.update_many(
+            {"athlete_telegram_id": int(src)},
+            {"$set": {"athlete_telegram_id": int(tgid)}})
+    except Exception:
+        pass
+    # coach_links: у placeholder может быть активная связь с тренером, а у
+    # нового пользователя — уже созданная (например, предыдущая попытка redeem
+    # прервалась). Уникальный индекс пары не даёт сделать две связи, поэтому
+    # при конфликте связь placeholder удаляем, а существующую активируем.
+    try:
+        await db.coach_links.update_many(
+            {"athlete_telegram_id": int(src)},
+            {"$set": {"athlete_telegram_id": int(tgid), "status": "active",
+                      "updated_at": now_iso}})
+    except DuplicateKeyError:
+        await db.coach_links.delete_many(
+            {"athlete_telegram_id": int(src), "coach_telegram_id": coach_tgid})
+    link = await db.coach_links.find_one(
+        {"coach_telegram_id": coach_tgid, "athlete_telegram_id": int(tgid)}, {"_id": 0})
+    if not link:
+        new_link = CoachLink(coach_telegram_id=coach_tgid, athlete_telegram_id=int(tgid))
+        link_doc = new_link.model_dump()
+        link_doc["created_at"] = link_doc["created_at"].isoformat()
+        link_doc["updated_at"] = link_doc["updated_at"].isoformat()
+        try:
+            await db.coach_links.insert_one(link_doc)
+        except DuplicateKeyError:
+            await db.coach_links.update_one(
+                {"coach_telegram_id": coach_tgid, "athlete_telegram_id": int(tgid)},
+                {"$set": {"status": "active", "updated_at": now_iso}})
+    else:
+        await db.coach_links.update_one(
+            {"coach_telegram_id": coach_tgid, "athlete_telegram_id": int(tgid)},
+            {"$set": {"status": "active", "updated_at": now_iso}})
+    await db.coach_links.update_many(
+        {"athlete_telegram_id": int(tgid), "coach_telegram_id": {"$ne": coach_tgid},
+         "status": "active"},
+        {"$set": {"status": "revoked", "updated_at": now_iso}})
+
+    # Имя клиента не перезатираем введённое при регистрации, но сохраняем
+    # телефон/заметку тренера, если их у нового аккаунта ещё нет.
+    carry = {"coach_telegram_id": coach_tgid, "claimed_from_client": int(src),
+             "claimed_at": now_iso}
+    if placeholder.get("phone"):
+        carry["phone"] = placeholder["phone"]
+    if placeholder.get("coach_note"):
+        carry["coach_note"] = placeholder["coach_note"]
+    await db.users.update_one({"telegram_id": int(tgid)}, {"$set": carry})
+    await db.users.update_one(
+        {"telegram_id": int(src), "pending_client": True},
+        {"$set": {"pending_client": False, "claimed_by_telegram_id": int(tgid),
+                  "claimed_at": now_iso, "updated_at": now_iso}})
+    await db.invite_codes.update_one(
+        {"id": invite["id"]},
+        {"$set": {"claimed_by_telegram_id": int(tgid), "claimed_at": now_iso}})
+
+    sessions_count = moved.get("workout_sessions", 0)
+    logger.info(f"Invite {invite.get('code')}: claimed placeholder={src} -> user={tgid}, "
+                f"sessions={sessions_count}, moved={moved}")
+    return {"claimed": True, "history_sessions": sessions_count, "moved": moved}
+
+
 @api_router.post("/invites/redeem")
 async def redeem_invite(payload: InviteRedeemReq, current: dict = Depends(get_current_user)):
-    """Применить инвайт-код: выдаёт доступ (onboarded), tier и права из инвайта."""
+    """Применить инвайт-код: выдаёт доступ (onboarded), tier и права из инвайта.
+
+    Именной код, выпущенный для созданного тренером клиента, дополнительно
+    переносит на регистрирующегося пользователя всю уже накопленную историю
+    тренировок и план (см. `_claim_placeholder_client`).
+    """
     code = (payload.code or "").strip().upper()
     if not code:
         raise HTTPException(status_code=400, detail="Код не указан")
@@ -2125,7 +2728,12 @@ async def redeem_invite(payload: InviteRedeemReq, current: dict = Depends(get_cu
     # Идемпотентный повтор того же кода — просто возвращаем capabilities.
     if user.get("redeemed_invite_id") == invite["id"]:
         return _get_capabilities(user)
-    if user.get("onboarded_at"):
+    # Именной клиентский код можно применить и к уже онбордженному аккаунту:
+    # тренер заранее вёл историю этого человека, и он мог зарегистрироваться
+    # раньше (например, как самостоятельный атлет). Обычные коды по-прежнему
+    # одноразовые «на вход».
+    is_claim_code = bool(invite.get("target_athlete_telegram_id"))
+    if user.get("onboarded_at") and not is_claim_code:
         raise HTTPException(status_code=400, detail="Доступ уже выдан. Обратитесь к администратору для смены режима.")
 
     # Атомарный захват использования (гонка двух redeem одного кода).
@@ -2167,6 +2775,13 @@ async def redeem_invite(payload: InviteRedeemReq, current: dict = Depends(get_cu
         if coach_tgid == tgid:
             await db.invite_codes.update_one({"id": invite["id"]}, {"$inc": {"uses": -1}})
             raise HTTPException(status_code=400, detail="Нельзя применить собственный код.")
+        # Именной код: история/план «карманного» клиента переезжают на новый
+        # аккаунт ДО создания связи (claim сам перепривязывает coach_links,
+        # а затем пользователь получает полные capabilities уже с историей).
+        claimed = await _claim_placeholder_client(invite, tgid, coach_tgid, now_iso)
+        if claimed.get("claimed"):
+            set_fields["claimed_from_client"] = invite.get("target_athlete_telegram_id")
+            set_fields["claimed_at"] = now_iso
         link = await db.coach_links.find_one(
             {"coach_telegram_id": coach_tgid, "athlete_telegram_id": tgid}, {"_id": 0}
         )
@@ -2180,7 +2795,13 @@ async def redeem_invite(payload: InviteRedeemReq, current: dict = Depends(get_cu
             link_doc = new_link.model_dump()
             link_doc["created_at"] = link_doc["created_at"].isoformat()
             link_doc["updated_at"] = link_doc["updated_at"].isoformat()
-            await db.coach_links.insert_one(link_doc)
+            try:
+                await db.coach_links.insert_one(link_doc)
+            except DuplicateKeyError:
+                # Гонка двух redeem одного кода: связь уже создана.
+                await db.coach_links.update_one(
+                    {"coach_telegram_id": coach_tgid, "athlete_telegram_id": tgid},
+                    {"$set": {"status": "active", "updated_at": now_iso}})
         # Один активный тренер на атлета: остальные связи — revoked.
         await db.coach_links.update_many(
             {"athlete_telegram_id": tgid, "coach_telegram_id": {"$ne": coach_tgid}, "status": "active"},
@@ -2412,6 +3033,7 @@ async def set_plan_visibility(plan_id: str, payload: VisibilityReq,
         raise HTTPException(status_code=400, detail="visibility должен быть draft или published")
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     now = datetime.now(timezone.utc).isoformat()
     set_fields = {"visibility": vis, "updated_at": now}
     if vis == "published":
@@ -2420,6 +3042,10 @@ async def set_plan_visibility(plan_id: str, payload: VisibilityReq,
         set_fields["status"] = "active"
         if not plan.get("published_at"):
             set_fields["published_at"] = now
+        # Старт отсчитывается от публикации, иначе автопрокрутка недель
+        # (см. _effective_plan_week) не с чего считать.
+        if not plan.get("start_date"):
+            set_fields["start_date"] = now[:10]
         await db.plans.update_many(
             {"athlete_telegram_id": plan.get("athlete_telegram_id"),
              "status": {"$in": ["active", "draft"]}, "id": {"$ne": plan_id}},
@@ -2438,6 +3064,7 @@ async def publish_plan_week(plan_id: str, week: int, payload: WeekPublishReq,
                             current: dict = Depends(get_current_user)):
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     weeks = plan.get("weeks", [])
     found = False
     for w in weeks:
@@ -2467,6 +3094,7 @@ async def set_plan_training_days(plan_id: str, payload: TrainingDaysReq,
     norm = sorted(set(int(d) for d in days))
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     set_fields = {"training_days": norm, "updated_at": datetime.now(timezone.utc).isoformat()}
     # Ремаппим дни снимка плана, чтобы спортсмен реально увидел изменение в календаре.
     # Без этого недельный селектор/прогресс берут дни из week.days и не реагируют на training_days.
@@ -2582,6 +3210,53 @@ def _find_day(week_obj: dict, day: int):
     return next((d for d in (week_obj.get("days") or []) if d.get("day_index") == day), None)
 
 
+def _effective_plan_week(plan: dict) -> int:
+    """Текущая неделя плана, посчитанная по календарю от `start_date`.
+
+    Проблема, которую это решает: поле `current_week` менялось только вручную
+    (PATCH /plans/{id}) и на практике осталось равным 1 у ВСЕХ 27 планов —
+    то есть план не «прокручивался». Клиент открывал приложение через два
+    месяца и видел ту же первую неделю; тренер не понимал, на каком месте
+    клиент. `start_date` тоже был почти мёртв (заполнен у 1 плана из 27).
+
+    Правила:
+      * нет `start_date` — считаем, что план стартовал сегодня, и возвращаем
+        сохранённый `current_week` (обратная совместимость, ничего не ломаем);
+      * дата старта в будущем — неделя 1;
+      * истёк срок плана — зажимаем в последнюю неделю (план «закончился», но
+        не уходит в несуществующую неделю);
+      * результат не мутирует БД: это вычисление при чтении. Так не возникает
+        гонок и не нужно миграций, а значение всегда согласовано с календарём.
+    """
+    try:
+        start = plan.get("start_date")
+        if not start:
+            return max(1, int(plan.get("current_week") or 1))
+        start_d = None
+        if isinstance(start, str):
+            start_d = date.fromisoformat(start[:10])
+        elif isinstance(start, datetime):
+            start_d = start.date()
+        elif isinstance(start, date):
+            start_d = start
+        if not start_d:
+            return max(1, int(plan.get("current_week") or 1))
+
+        total = len(plan.get("weeks") or []) or 1
+
+        # Одна неделя плана = 7 календарных дней независимо от числа
+        # тренировочных дней: так «неделя 2» наступает через 7 дней, а не
+        # после второй тренировки.
+        delta_days = (_app_today() - start_d).days
+        if delta_days < 0:
+            return 1
+        week_no = delta_days // 7 + 1
+        return max(1, min(week_no, total))
+    except Exception:
+        # Кривая дата не должна ронять выдачу плана.
+        return max(1, int(plan.get("current_week") or 1))
+
+
 async def _save_plan_weeks(plan_id: str, weeks: list):
     await db.plans.update_one(
         {"id": plan_id},
@@ -2600,6 +3275,7 @@ async def update_plan_meta(plan_id: str, payload: PlanMetaReq,
     """Переименовать план / задать текущую неделю / дату старта."""
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     set_fields = {"updated_at": datetime.now(timezone.utc).isoformat()}
     if payload.name is not None and payload.name.strip():
         set_fields["name"] = payload.name.strip()
@@ -2622,6 +3298,7 @@ async def upsert_plan_day(plan_id: str, payload: PlanDayUpsertReq,
         raise HTTPException(status_code=400, detail="day: 1..7")
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     week_obj = _find_week(plan, payload.week)
     if not week_obj:
         raise HTTPException(status_code=404, detail="Week not found")
@@ -2647,6 +3324,7 @@ async def delete_plan_day(plan_id: str, week: int, day: int,
                           current: dict = Depends(get_current_user)):
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     week_obj = _find_week(plan, week)
     if not week_obj:
         raise HTTPException(status_code=404, detail="Week not found")
@@ -2664,6 +3342,7 @@ async def upsert_plan_exercise(plan_id: str, payload: PlanExerciseReq,
     """Добавить (order=None) или изменить (order задан) упражнение в дне."""
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     week_obj = _find_week(plan, payload.week)
     if not week_obj:
         raise HTTPException(status_code=404, detail="Week not found")
@@ -2686,6 +3365,7 @@ async def delete_plan_exercise(plan_id: str, week: int, day: int, order: int,
                                current: dict = Depends(get_current_user)):
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     week_obj = _find_week(plan, week)
     if not week_obj:
         raise HTTPException(status_code=404, detail="Week not found")
@@ -2707,6 +3387,7 @@ async def add_plan_week(plan_id: str, current: dict = Depends(get_current_user))
     """Добавить пустую неделю в конец плана."""
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     weeks = plan.get("weeks") or []
     next_index = (max((w.get("week_index", 0) for w in weeks), default=0)) + 1
     weeks.append({"week_index": next_index, "published": True, "days": []})
@@ -2719,6 +3400,7 @@ async def delete_plan_week(plan_id: str, week: int,
     """Удалить неделю и пере-нумеровать оставшиеся (1..N)."""
     plan = await _get_plan_or_404(plan_id)
     await _assert_can_edit_plan(current, plan)
+    await _assert_can_manage_plan(current, plan)
     weeks = sorted(plan.get("weeks") or [], key=lambda w: w.get("week_index", 0))
     new_weeks = [w for w in weeks if w.get("week_index") != week]
     if len(new_weeks) == len(weeks):
@@ -2768,12 +3450,21 @@ def _resolve_sets(pe, orm):
     out = []
     for s in scheme:
         w = s.get("weight")
-        out.append({
+        row = {
             "weight": w,
             "sets": s.get("sets") or 1,
             "reps": s.get("reps") or 0,
             "percent_1rm": percent_of(w, slug, orm),
-        })
+        }
+        # Комментарий тренера к группе подходов («с помощью в конце») переживает
+        # все преобразования схемы и попадает в историю/карточку тренировки.
+        note = (s.get("notes") or s.get("note") or "").strip()
+        if note:
+            row["notes"] = note[:500]
+        drop = _diary_drop_marker(s.get("drop"))
+        if drop:
+            row["drop"] = drop
+        out.append(row)
     return out
 
 
@@ -2783,21 +3474,28 @@ def _expand_set_logs(sets_scheme):
     logs = []
     for grp in (sets_scheme or []):
         n = max(1, int(grp.get("sets") or 1))
+        note = (grp.get("notes") or grp.get("note") or "").strip()
+        drop = _diary_drop_marker(grp.get("drop"))
         for _ in range(n):
-            logs.append({
+            log = {
                 "weight": grp.get("weight"),
                 "reps": int(grp.get("reps") or 0),
                 "percent_1rm": grp.get("percent_1rm"),
                 "done": False,
                 "skipped": False,
-            })
+            }
+            if drop:
+                log["drop"] = drop
+            if note:
+                log["notes"] = note[:500]
+            logs.append(log)
     return logs
 
 
 def _scheme_from_logs(set_logs, only_done=True):
     """Собирает групповую схему (weight×sets×reps) из плоского списка подходов.
-    Подряд идущие одинаковые (вес, повторы, %) сворачиваются в одну группу.
-    only_done=True — учитывать только выполненные подходы (факт)."""
+    Подряд идущие одинаковые (вес, повторы, %, комментарий) сворачиваются в одну
+    группу. only_done=True — учитывать только выполненные подходы (факт)."""
     groups = []
     for lg in (set_logs or []):
         if only_done and not lg.get("done"):
@@ -2805,10 +3503,20 @@ def _scheme_from_logs(set_logs, only_done=True):
         w = lg.get("weight")
         r = int(lg.get("reps") or 0)
         p = lg.get("percent_1rm")
-        if groups and groups[-1]["weight"] == w and groups[-1]["reps"] == r and groups[-1].get("percent_1rm") == p:
+        note = (lg.get("notes") or lg.get("note") or "").strip()[:500]
+        drop = _diary_drop_marker(lg.get("drop"))
+        if (groups and groups[-1]["weight"] == w and groups[-1]["reps"] == r
+                and groups[-1].get("percent_1rm") == p
+                and groups[-1].get("drop") == drop
+                and (groups[-1].get("notes") or "") == note):
             groups[-1]["sets"] += 1
         else:
-            groups.append({"weight": w, "sets": 1, "reps": r, "percent_1rm": p})
+            row = {"weight": w, "sets": 1, "reps": r, "percent_1rm": p}
+            if note:
+                row["notes"] = note
+            if drop:
+                row["drop"] = drop
+            groups.append(row)
     return groups
 
 
@@ -2831,6 +3539,11 @@ def _view_exercise(pe, orm, order, status="pending"):
         "tonnage": scheme_tonnage(sets),
         "status": status,
         "comment": pe.get("comment"),
+        # Заметка тренера к упражнению («пауза в нижней точке», «с помощью в
+        # конце»). Поле есть в модели (models.py: ProgramExercise.notes) и тренер
+        # его заполняет в редакторе плана, но в карточку сессии оно не попадало —
+        # клиент наставление не видел. В БД таких заметок 60.
+        "notes": pe.get("notes"),
         "edited": pe.get("edited", False),
         "lift_group": pe.get("lift_group"),
         "is_accessory": is_acc,
@@ -3190,6 +3903,51 @@ async def _notify_user(telegram_id: Optional[int], event_type: str, payload: dic
         logger.warning(f"notify_user broadcast failed: {e}")
 
 
+async def _finalize_session_side_effects(session: dict) -> None:
+    """Единая точка побочных эффектов завершения тренировки.
+
+    Зачем отдельная функция: тренировка «завершается» в трёх местах — явный
+    `POST /sessions/{id}/finish`, действие по упражнению (`action=done|skip`,
+    которое доводит все подходы) и правка упражнения. Раньше побочные эффекты
+    были скопированы только в `/finish`, поэтому при авто-завершении:
+      * `live_status` оставался `on_workout` → в кабинете тренера клиент навсегда
+        «сейчас тренируется» (так зависло 34 из 87 реальных сессий);
+      * `notify_coach_on_workout_complete` не вызывался → тренеру не приходило
+        сообщение в Telegram;
+      * `_store_muscle_load` не запускался → карта мышц не пополнялась.
+    Теперь все три пути зовут одну функцию, и поведение совпадает.
+
+    Ошибки внутри глушим: завершение тренировки не должно падать из-за внешнего
+    канала (Telegram недоступен, ИИ-разбор упал и т.п.).
+    """
+    session_id = session.get("id")
+    coach_id = session.get("coach_telegram_id")
+    athlete_id = session.get("athlete_telegram_id")
+
+    # 1) Личный live-статус тренеру: «клиент закончил» вместо «тренируется».
+    if coach_id:
+        try:
+            await manager.broadcast(f"user:{coach_id}", "client_status_change", {
+                "athlete_telegram_id": athlete_id,
+                "status": "completed",
+                "session_id": session_id,
+            })
+        except Exception as e:
+            logger.warning(f"client_status_change broadcast failed: {e}")
+
+    # 2) Фоновый разбор мышц (правила сразу, ИИ — если настроен).
+    try:
+        asyncio.create_task(_store_muscle_load(session_id, use_ai=_ai_muscles_enabled()))
+    except Exception:
+        logger.warning("Failed to schedule muscle analysis", exc_info=True)
+
+    # 3) Telegram-сообщение тренеру о завершении.
+    try:
+        await notify_coach_on_workout_complete(db, session_id, athlete_id)
+    except Exception as e:
+        logger.warning(f"Failed to send notification to coach: {e}")
+
+
 async def _touch_session_event(session_id: str) -> str:
     ts = datetime.now(timezone.utc).isoformat()
     await db.workout_sessions.update_one(
@@ -3348,6 +4106,9 @@ async def start_session(req: SessionStartReq, current_user: dict = Depends(get_c
     if coach_led:
         if uid != req.coach_telegram_id:
             raise HTTPException(status_code=403, detail="Старт от имени другого тренера запрещён")
+        # Тренерский старт доступен только в режиме тренера (defense in depth:
+        # остальные coach-эндпоинты уже проверяют это).
+        _assert_coach_mode(current_user)
         await _assert_coach_of(req.coach_telegram_id, req.athlete_telegram_id)
     else:
         # Обычный старт: только сам спортсмен или его активный тренер
@@ -3365,18 +4126,26 @@ async def start_session(req: SessionStartReq, current_user: dict = Depends(get_c
     if existing:
         return _serialize_session(existing)
 
-    # Запрет нескольких одновременных тренировок: незавершённая НЕ на паузе сессия в другой день
+    # Одна живая тренировка на спортсмена (в т.ч. поставленная на паузу: индекс
+    # в seed считает paused-сессию активной, поэтому «пауза» не должна
+    # пропускать второй старт — иначе получим 500 из insert вместо 409).
     active_other = await db.workout_sessions.find_one(
-        {"athlete_telegram_id": req.athlete_telegram_id,
-         "status": "in_progress", "paused": {"$ne": True}},
-        {"_id": 0},
+        {"athlete_telegram_id": req.athlete_telegram_id, "status": "in_progress"},
+        {"_id": 0}, sort=[("created_at", -1)],
     )
     if active_other:
+        paused = bool(active_other.get("paused"))
+        is_diary = active_other.get("mode") == "diary"
+        who = "У спортсмена" if coach_led else "У вас"
+        if is_diary:
+            msg = f"{who} уже открыта живая запись дневника. Завершите её, чтобы начать тренировку по плану."
+        elif paused:
+            msg = f"{who} есть тренировка на паузе. Продолжите или завершите её, чтобы начать новую."
+        else:
+            msg = f"{who} уже есть активная тренировка. Завершите её, чтобы начать новую."
         raise HTTPException(status_code=409, detail={
             "error": "active_session_exists",
-            "message": ("У спортсмена уже есть активная тренировка. Завершите её, чтобы начать новую."
-                        if coach_led else
-                        "У вас уже есть активная тренировка. Завершите её, чтобы начать новую."),
+            "message": msg,
             "session_id": active_other["id"],
             "plan_id": active_other.get("plan_id"),
             "week_index": active_other.get("week_index"),
@@ -3384,6 +4153,8 @@ async def start_session(req: SessionStartReq, current_user: dict = Depends(get_c
             # дата/название нужны клиенту, чтобы предложить «перейти к этой тренировке»
             "date": active_other.get("date"),
             "title": active_other.get("title"),
+            "mode": active_other.get("mode"),
+            "paused": paused,
         })
 
     week_obj = next((w for w in (plan.get("weeks") or []) if w.get("week_index") == req.week), None)
@@ -3427,12 +4198,32 @@ async def start_session(req: SessionStartReq, current_user: dict = Depends(get_c
         await db.workout_sessions.insert_one(dict(session))
     except DuplicateKeyError:
         # Гонка двух стартов: одна активная сессия на спортсмена (см. индекс в seed).
+        # Идемпотентно возвращаем ТОЛЬКО эту же тренировку; чужую активную сессию
+        # (другой день/план или живую запись дневника) отдавать нельзя — клиент
+        # решил бы, что стартовал именно этот день.
         dup = await db.workout_sessions.find_one(
             {"athlete_telegram_id": req.athlete_telegram_id, "status": "in_progress"},
             {"_id": 0},
         )
-        if dup:
+        if dup and (dup.get("plan_id") == req.plan_id
+                    and dup.get("week_index") == req.week
+                    and dup.get("day_index") == req.day
+                    and dup.get("mode") != "diary"):
             return _serialize_session(dup)
+        if dup:
+            raise HTTPException(status_code=409, detail={
+                "error": "active_session_exists",
+                "message": ("У спортсмена уже идёт другая тренировка. Завершите её, чтобы начать эту."
+                            if coach_led else
+                            "У вас уже идёт другая тренировка. Завершите её, чтобы начать эту."),
+                "session_id": dup.get("id"),
+                "plan_id": dup.get("plan_id"),
+                "week_index": dup.get("week_index"),
+                "day_index": dup.get("day_index"),
+                "date": dup.get("date"),
+                "title": dup.get("title"),
+                "mode": dup.get("mode"),
+            })
         raise HTTPException(status_code=409, detail="У вас уже есть активная тренировка")
     logger.info(f"Session started ({session['started_by']}): {session['id']} plan={req.plan_id} day={req.day}")
     
@@ -3677,6 +4468,12 @@ async def update_session_exercise(
         s["exercises"] = exs
         s["finished_at"] = finished_at
         set_fields["stats"] = _session_stats(s)
+        # live_status иначе остаётся "on_workout": тренер видит клиента
+        # «сейчас тренируется» вечно (именно так зависло 34 из 87 сессий).
+        # Ставим как в /finish, чтобы авто-завершение не оставляло фантом.
+        set_fields["live_status"] = "completed"
+        set_fields["status_updated_at"] = datetime.now(timezone.utc)
+        set_fields["paused"] = False
     res = await db.workout_sessions.update_one(
         {"id": session_id, "version": s.get("version") or 0},
         {"$set": set_fields},
@@ -3694,6 +4491,9 @@ async def update_session_exercise(
             "session_id": s["id"], "plan_id": s.get("plan_id"),
             "athlete_telegram_id": s["athlete_telegram_id"],
         })
+        # Авто-завершение обязано вести себя как явный finish: иначе тренер
+        # не получает Telegram-сообщение и карта мышц не пополняется.
+        await _finalize_session_side_effects(s)
     return _serialize_session(s)
 
 
@@ -3788,7 +4588,12 @@ async def log_session_set(
             target["filled_by"] = actor
         target["status"] = "done" if any_done else "skipped"
     else:
-        target["status"] = "in_progress" if any_settled else (target.get("status") or "pending")
+        # Упражнение «разотметили»: оставлять статус done/skipped нельзя — иначе
+        # карточка врёт (галочка снята, а упражнение «выполнено»), а _session_stats
+        # считает несуществующие подходы. Возвращаем упражнение в работу.
+        target["status"] = "in_progress" if any_settled else "pending"
+        if target["status"] == "pending":
+            target["filled_by"] = None
 
     # Активное упражнение: следующий pending → in_progress, если активного нет
     if not any(e["status"] == "in_progress" for e in exs):
@@ -3814,6 +4619,11 @@ async def log_session_set(
         s["exercises"] = exs
         s["finished_at"] = finished_at
         set_fields["stats"] = _session_stats(s)
+        # Как в /finish: без этого live_status остаётся "on_workout" и клиент
+        # навсегда висит у тренера как «сейчас тренируется».
+        set_fields["live_status"] = "completed"
+        set_fields["status_updated_at"] = datetime.now(timezone.utc)
+        set_fields["paused"] = False
     res = await db.workout_sessions.update_one(
         {"id": session_id, "version": s.get("version") or 0}, {"$set": set_fields})
     if res.matched_count == 0:
@@ -3828,6 +4638,9 @@ async def log_session_set(
             "session_id": s["id"], "plan_id": s.get("plan_id"),
             "athlete_telegram_id": s["athlete_telegram_id"],
         })
+        # Авто-завершение обязано вести себя как явный finish: иначе тренер
+        # не получает Telegram-сообщение и карта мышц не пополняется.
+        await _finalize_session_side_effects(s)
     return _serialize_session(s)
 
 
@@ -3970,52 +4783,49 @@ async def finish_session(session_id: str, current_user: dict = Depends(get_curre
     frozen = _session_stats(s)
     
     # Обновить статус с live_status
-    await db.workout_sessions.update_one(
-        {"id": session_id},
-        {"$set": {
-            "status": "finished",
-            "finished_at": finished_at,
-            "updated_at": now,
-            "last_event_at": now,
-            "stats": frozen,
-            "paused": False,
-            "live_status": "completed",
-            "status_updated_at": datetime.now(timezone.utc)
-        }},
-    )
+    upd = {
+        "status": "finished",
+        "finished_at": finished_at,
+        "updated_at": now,
+        "last_event_at": now,
+        "stats": frozen,
+        "paused": False,
+        "live_status": "completed",
+        "status_updated_at": datetime.now(timezone.utc),
+        "version": (s.get("version") or 0) + 1,
+    }
+    res = await db.workout_sessions.update_one(
+        {"id": session_id, "version": s.get("version") or 0}, {"$set": upd})
+    if not res.matched_count:
+        # Кто-то изменил/завершил тренировку между чтением и записью: не
+        # перетираем чужие правки молча — отдаём актуальное состояние.
+        fresh = await db.workout_sessions.find_one({"id": session_id}, {"_id": 0})
+        if fresh and fresh.get("status") == "finished":
+            return _serialize_session(fresh)
+        raise HTTPException(status_code=409,
+                            detail="Тренировка изменилась. Обновите и повторите завершение")
     
     s["last_event_at"] = now
     s["live_status"] = "completed"
+    s["status"] = "finished"
+    s["finished_at"] = finished_at
+    s["paused"] = False
+    s["version"] = upd["version"]
+    s["stats"] = frozen
     
     # WebSocket broadcast
     await _rt_session(s.get("plan_id"), "session.finished", s)
-    
-    # WebSocket broadcast live-статуса тренеру (личная комната user:{tgid})
-    if s.get("coach_telegram_id"):
-        await manager.broadcast(f"user:{s['coach_telegram_id']}", "client_status_change", {
-            "athlete_telegram_id": s["athlete_telegram_id"],
-            "status": "completed",
-            "session_id": session_id
-        })
-    
+
     await _notify_user(s.get("coach_telegram_id"), "session.finished", {
         "session_id": s["id"], "plan_id": s.get("plan_id"),
         "athlete_telegram_id": s["athlete_telegram_id"],
     })
-    
-    # Фоновый разбор мышц (правила сразу, ИИ — если настроен). Ошибки не влияют
-    # на завершение тренировки: карта мышц посчитается и без него.
-    try:
-        asyncio.create_task(_store_muscle_load(session_id, use_ai=_ai_muscles_enabled()))
-    except Exception:
-        logger.warning("Failed to schedule muscle analysis", exc_info=True)
 
-    # Отправить Telegram уведомление тренеру
-    try:
-        await notify_coach_on_workout_complete(db, session_id, s["athlete_telegram_id"])
-    except Exception as e:
-        logger.warning(f"Failed to send notification to coach: {e}")
-    
+    # Общие побочные эффекты завершения (live-статус тренеру, карта мышц,
+    # Telegram). Вынесены в одну функцию, чтобы авто-завершение из PATCH-путей
+    # вело себя точно так же, как явный finish.
+    await _finalize_session_side_effects(s)
+
     return _serialize_session(s)
 
 
@@ -5247,7 +6057,9 @@ def _ai_muscles_enabled() -> bool:
 @api_router.get("/sessions/{session_id}/muscle-map")
 async def session_muscle_map(
     session_id: str,
-    live: bool = Query(default=False),
+    # Обычный bool (не Query(...)): значение по умолчанию остаётся False и при
+    # прямом вызове функции в тестах — Query-объект truthy и «съедал» проверку.
+    live: bool = False,
     current_user: dict = Depends(get_current_user),
 ):
     """Карта мышц тренировки.
@@ -5662,12 +6474,14 @@ def _assert_can_log_permission(user: Optional[dict], athlete_tgid: int,
                                perm_key: str, detail: str) -> None:
     """Self-fill: сам атлет должен иметь право perm_key; тренер/админ проходят.
 
-    Зеркалит _assert_can_selffill_strength для кардио/питания.
+    Зеркалит _assert_can_selffill_strength для кардио/питания. Условие намеренно
+    не зависит от `onboarded`: иначе пользователь без `onboarded_at` обходил бы
+    ограничение прямым вызовом API (см. комментарий в _assert_can_selffill_strength).
     """
     if (user or {}).get("telegram_id") != athlete_tgid:
         return
     caps = _get_capabilities(user)
-    if caps["onboarded"] and not caps["permissions"].get(perm_key, False):
+    if not caps["permissions"].get(perm_key, False):
         raise HTTPException(status_code=403, detail=detail)
 
 
@@ -5807,7 +6621,7 @@ async def create_cardio(payload: CardioCreateReq, current: dict = Depends(get_cu
                                    "Заполнение кардио недоступно: обратитесь к администратору")
 
     fields = _clean_cardio_payload(payload.model_dump(exclude_none=True))
-    fields.setdefault("date", datetime.now(timezone.utc).date().isoformat())
+    fields.setdefault("date", _app_today().isoformat())
     fields.setdefault("type", "treadmill")
     fields.setdefault("intensity", "moderate")
     fields.setdefault("source", "manual")
@@ -6056,7 +6870,7 @@ async def cardio_parse_photo_bg(files: list[UploadFile] = File(...),
     images = [{"mime": mime, "data_b64": base64.b64encode(raw).decode("ascii")}]
 
     async def _factory(job_id):
-        await _update_job_progress(job_id, "running", "Считываем показатели тренажёра…")
+        await _update_job_progress(job_id, "running", "Считываем показатели тренажёра…", 15)
         text = await _ai_chat_vision(_CARDIO_VISION_PROMPT, images)
         data = _extract_json(text)
         if not isinstance(data, dict):
@@ -6285,12 +7099,15 @@ async def ai_status(current: dict = Depends(get_current_user)):
     }
 
 
-async def _ai_chat(messages, temperature=0.3, json_mode=True, extra=None):
+async def _ai_chat(messages, temperature=0.3, json_mode=True, extra=None, request_timeout=180):
     """Запрос в OpenAI-совместимый чат.
 
     `extra` — необязательные параметры конкретного провайдера (например
     управление «размышлениями» модели). Если провайдер их не понимает,
     повторяем запрос без них и без response_format — так вызов не падает.
+
+    `request_timeout` — таймаут HTTP-запроса в секундах (по умолчанию 180).
+    Для Оракула используется 40 с, чтобы не держать спиннер тренера.
     """
     cfg = _ai_config()
     if not (cfg["base_url"] and cfg["api_key"]):
@@ -6307,7 +7124,7 @@ async def _ai_chat(messages, temperature=0.3, json_mode=True, extra=None):
         body.update(extra)
     url = f"{cfg['base_url']}/chat/completions"
     try:
-        async with httpx.AsyncClient(timeout=180) as c:
+        async with httpx.AsyncClient(timeout=request_timeout) as c:
             r = await c.post(url, json=body, headers=headers)
             if r.status_code == 400 and (extra or json_mode):
                 # провайдер не поддерживает часть полей — повторяем «минимальным» телом
@@ -6817,13 +7634,27 @@ def _ai_require_enabled():
                             detail="ИИ-анализ пока не настроен: не задан API-ключ сервиса")
 
 
-async def _update_job_progress(job_id, status, progress=None):
-    """Безопасно обновить статус и/или прогресс ИИ-задачи в БД (подавляет дубликат-ключ)."""
-    update = {"status": status}
+async def _update_job_progress(job_id, status, progress=None, pct=None):
+    """Безопасно обновить статус и/или прогресс ИИ-задачи в БД.
+
+    ``pct`` — целые 0..100 для полосы прогресса на клиенте. Пока задача
+    выполняется, значение ограничено сверху 95: 100 % показываем только по
+    факту завершения. Сам процент пишется через ``$max``, чтобы полоса не
+    ползла назад: после стартовых стадий (2 %, 20 %, 45 %) процент из
+    объёма ответа начинается с нуля.
+    """
+    set_doc = {"status": status}
     if progress is not None:
-        update["progress"] = progress[:2000]
+        set_doc["progress"] = progress[:2000]
+    update = {"$set": set_doc}
+    if pct is not None:
+        p = int(max(0, min(100, pct)))
+        if status == "done":
+            set_doc["progress_pct"] = 100
+        else:
+            update["$max"] = {"progress_pct": min(95, p)}
     try:
-        await db.ai_jobs.update_one({"id": job_id}, {"$set": update})
+        await db.ai_jobs.update_one({"id": job_id}, update)
     except Exception:
         logger.exception(f"Failed to update job {job_id}")
 
@@ -6897,13 +7728,13 @@ async def _ai_chat_stream(messages, job_id, temperature=0.3, json_mode=True, ext
                                     _update_job_progress(job_id, "running", reasoning[-2000:])
                                 )
                             else:
-                                # Нет рассуждений — показываем прогресс по объёму
-                                new_chars = len(full_content) - content_len_at_last_store
+                                # Нет рассуждений — показываем прогресс по объёму:
+                                # ~20 000 символов ответа считаем за полный проход.
                                 content_len_at_last_store = len(full_content)
-                                pct = min(100, len(full_content) // 200)
+                                pct = min(95, len(full_content) // 200)
                                 progress_msg = f"Обработано {len(full_content)} символов ответа…"
                                 asyncio.create_task(
-                                    _update_job_progress(job_id, "running", progress_msg)
+                                    _update_job_progress(job_id, "running", progress_msg, pct)
                                 )
     except httpx.HTTPError as e:
         raise HTTPException(status_code=502, detail=f"ИИ-сервис недоступен: {e.__class__.__name__}")
@@ -6929,14 +7760,14 @@ async def _ai_start_job(current, kind, coro_factory):
     now_iso = datetime.now(timezone.utc).isoformat()
     await db.ai_jobs.insert_one({
         "id": job_id, "telegram_id": current.get("telegram_id"), "kind": kind,
-        "status": "running", "progress": "", "template": None, "error": None,
+        "status": "running", "progress": "", "progress_pct": 2, "template": None, "error": None,
         "created_at": now_iso, "started_at": now_iso,
     })
 
     async def _run():
         try:
             tpl = await coro_factory(job_id)
-            await _update_job_progress(job_id, "done", progress="")
+            await _update_job_progress(job_id, "done", progress="", pct=100)
             if tpl:
                 await db.ai_jobs.update_one({"id": job_id}, {"$set": {"template": tpl}})
         except HTTPException as e:
@@ -6997,6 +7828,7 @@ async def ai_generate_program(payload: AiGenerateReq, current: dict = Depends(ge
     """Генерация программы (фоновая задача): промпт + ответы на уточняющие вопросы."""
     _rate_limit(f"ai:{current['telegram_id']}", 30, 600,
                 "Слишком много запросов к ИИ. Попробуйте позже.")
+    _assert_can_use_ai_programs(current)
     prompt = (payload.prompt or "").strip()
     if len(prompt) < 10:
         raise HTTPException(status_code=400, detail="Опишите пожелания подробнее (минимум 10 символов)")
@@ -7007,6 +7839,33 @@ async def ai_generate_program(payload: AiGenerateReq, current: dict = Depends(ge
     if qa_lines:
         extra = "\n\nОтветы пользователя на уточняющие вопросы (обязательно учти):\n" + "\n".join(qa_lines)
 
+    # Профиль спортсмена: оборудование и ограничения. Раньше ИИ-генерация их
+    # игнорировала — модель могла выдать приседания со штангой человеку с
+    # домашними гантелями и упражнения на спину при травме поясницы.
+    profile = await _diary_profile_get(current["telegram_id"])
+    equipment = profile.get("equipment") or "gym"
+    injuries = [str(i) for i in (profile.get("injuries") or []) if str(i).strip()]
+    exp = profile.get("experience") or "intermediate"
+    _EQUIP_TEXT = {
+        "gym": "полный зал (штанги, тренажёры, блоки)",
+        "barbell_home": "дом: штанга и стойки, гантели",
+        "dumbbells": "дом: только гантели",
+        "bodyweight": "без оборудования, только вес тела",
+    }
+    constraints = (
+        "\n\nОБЯЗАТЕЛЬНЫЕ ОГРАНИЧЕНИЯ (учти в каждом дне):\n"
+        f"- Оборудование: {_EQUIP_TEXT.get(equipment, equipment)}. "
+        "НЕ используй упражнения, для которых нет снаряда.\n"
+        f"- Опыт: {exp}.\n"
+    )
+    if injuries:
+        constraints += (
+            "- Травмы/ограничения: " + "; ".join(injuries) + ". "
+            "Исключи упражнения, нагружающие эти зоны, или предложи безопасную замену."
+        )
+    else:
+        constraints += "- Травм не заявлено."
+
     async def _factory(job_id):
         content = await _ai_chat_stream([
             {"role": "system", "content": _AI_SYSTEM_GEN},
@@ -7014,7 +7873,7 @@ async def ai_generate_program(payload: AiGenerateReq, current: dict = Depends(ge
                 "Составь ПОЛНОЦЕННУЮ объёмную тренировочную программу по пожеланиям пользователя: "
                 "5–8 упражнений в каждый тренировочный день, с прогрессией по неделям. "
                 "Если пользователь не указал длительность — сделай 4 недели; не более 12 недель. "
-                f"Пожелания:\n{prompt[:4000]}{extra}"},
+                f"Пожелания:\n{prompt[:4000]}{extra}{constraints}"},
         ], job_id=job_id, temperature=0.5, kind="generate")
         data = _extract_json(content)
         return await _ai_build_template(data, current, "ai")
@@ -7027,6 +7886,7 @@ async def ai_refine_program(payload: AiRefineReq, current: dict = Depends(get_cu
     """Правки готовой ИИ-программы по замечаниям пользователя (фоновая задача, тот же id)."""
     _rate_limit(f"ai:{current['telegram_id']}", 30, 600,
                 "Слишком много запросов к ИИ. Попробуйте позже.")
+    _assert_can_use_ai_programs(current)
     feedback = (payload.feedback or "").strip()
     if len(feedback) < 5:
         raise HTTPException(status_code=400, detail="Опишите, что исправить (минимум 5 символов)")
@@ -7191,11 +8051,11 @@ async def ai_parse_program_photo(files: list[UploadFile] = File(...),
 
     async def _factory(job_id):
         # Шаг 1: Gemini достаёт текст программы из изображений
-        await _update_job_progress(job_id, "running", "Распознаём фото через Gemini…")
+        await _update_job_progress(job_id, "running", "Распознаём фото через Gemini…", 20)
         extracted = await _ai_chat_vision(_VISION_EXTRACT_PROMPT, images)
         extracted = (extracted or "").strip()
         await _update_job_progress(job_id, "running",
-                                   "Фото распознаны, структурируем программу в DeepSeek…")
+                                   "Фото распознаны, структурируем программу в DeepSeek…", 45)
         if len(extracted) < 20:
             raise HTTPException(status_code=422,
                                 detail="Не удалось распознать программу на фото — проверьте качество снимков")
@@ -7239,17 +8099,63 @@ async def update_user_settings(telegram_id: int, payload: UserSettingsReq,
 # ===========================================================================
 
 # --- Каталог упражнений и резолвинг названий -------------------------------
-async def _diary_catalog(tgid):
-    catalog = await db.exercises.find(
+# Границы пользовательского ввода для записи тренировки. Совпадают с
+# ограничениями UI (CoachDiaryBoard), чтобы значения не «обрезались» молча.
+DIARY_MAX_EXERCISES = 40
+DIARY_MAX_SET_ROWS = 20
+DIARY_MAX_SETS_PER_ROW = 30
+DIARY_MAX_REPS = 500
+DIARY_MAX_WEIGHT = 2000.0
+DIARY_MAX_TITLE = 80
+
+_LIFT_GROUPS = ("squat", "bench", "deadlift")
+
+
+async def _diary_catalog_list(tgid):
+    """Все упражнения, доступные тренеру: встроенные + созданные им.
+
+    Отдаём списком — он нужен и конструктору (поиск похожих), и разбору
+    заметок (индекс синонимов строится по тем же документам).
+    """
+    return await db.exercises.find(
         {"$or": [{"is_builtin": True}, {"owner_telegram_id": tgid}]}, {"_id": 0}
-    ).to_list(1000)
+    ).to_list(4000)
+
+
+async def _diary_catalog(tgid):
+    """Каталог упражнений для резолвинга: by_name / by_slug / by_id / aliases.
+
+    ``by_alias`` — нормализованное название или синоним → документ каталога.
+    Именно он связывает «становку» с базовой тягой и «отведение в кроссовере»
+    с «отведением голени назад в кроссовере»: тренер не обязан помнить
+    каноническое название.
+    """
+    catalog = await _diary_catalog_list(tgid)
     by_name = {(ex.get("name") or "").strip().lower(): ex for ex in catalog if ex.get("name")}
     by_slug = {ex.get("slug"): ex for ex in catalog if ex.get("slug")}
-    return (by_name, by_slug, list(by_name.keys()))
+    by_id = {ex.get("id"): ex for ex in catalog if ex.get("id")}
+    by_alias = {}
+    for ex in catalog:
+        name = (ex.get("name") or "").strip()
+        if not name:
+            continue
+        keys = [name] + list(ex.get("aliases") or [])
+        for key in keys:
+            norm = exercise_names.normalize_name(key)
+            if norm:
+                by_alias.setdefault(norm, ex)
+    return {"by_name": by_name, "by_slug": by_slug, "by_id": by_id,
+            "by_alias": by_alias, "names": list(by_name.keys())}
 
 
-def _resolve_catalog_ex(name, slug, cat):
-    by_name, by_slug, names = cat
+def _resolve_catalog_ex(name, slug, cat, exercise_id=None):
+    """Справочник-упражнение: id → slug → точное имя → синоним → близкое имя."""
+    cat = cat or {}
+    by_name = cat.get("by_name") or {}
+    by_slug = cat.get("by_slug") or {}
+    by_id = cat.get("by_id") or {}
+    if exercise_id and exercise_id in by_id:
+        return by_id[exercise_id]
     if slug and slug in by_slug:
         return by_slug[slug]
     nm = (name or "").strip().lower()
@@ -7257,54 +8163,198 @@ def _resolve_catalog_ex(name, slug, cat):
         return None
     if nm in by_name:
         return by_name[nm]
-    close = difflib.get_close_matches(nm, names, n=1, cutoff=0.82)
+    # Синонимы каталога: «становка» → Становая тяга, «верхний блок» → Тяга
+    # верхнего блока. Работает только по явно заданным синонимам — угадывания
+    # по подстроке здесь нет, чтобы не привязать чужое упражнение.
+    alias_hit = (cat.get("by_alias") or {}).get(exercise_names.normalize_name(name))
+    if alias_hit:
+        return alias_hit
+    close = difflib.get_close_matches(nm, cat.get("names") or [], n=1, cutoff=0.82)
     return by_name[close[0]] if close else None
 
 
-def _norm_scheme(sets_in):
+def _valid_muscle_group(value):
+    """Ключ мышечной группы (legacy или канон карты мышц) либо None."""
+    v = (value or "").strip().lower()
+    return v if v in MUSCLE_CANON_MAP else None
+
+
+def _norm_scheme(sets_in, strict: bool = False):
+    """Нормализация схемы подходов записи дневника.
+
+    strict=True — валидация пользовательского ввода: некорректные значения дают
+    400 с понятным текстом, а не молча обрезаются/выбрасываются.
+    """
+    rows = list(sets_in or [])[:DIARY_MAX_SET_ROWS]
     scheme = []
-    for s in (sets_in or [])[:20]:
+    for raw in rows:
+        if not isinstance(raw, dict):
+            try:
+                raw = raw.model_dump()
+            except AttributeError:
+                raw = dict(raw)
         try:
-            n = max(1, min(30, int(s.get("sets") or 1)))
-            r = max(0, min(100, int(s.get("reps") or 0)))
+            n = int(raw.get("sets") if raw.get("sets") not in (None, "") else 1)
+            r = int(raw.get("reps") if raw.get("reps") not in (None, "") else 0)
         except (TypeError, ValueError):
+            if strict:
+                raise HTTPException(status_code=400,
+                                    detail="Подходы и повторы должны быть целыми числами")
             continue
-        w = s.get("weight")
-        try:
-            w = round(float(w), 2) if w is not None else None
-        except (TypeError, ValueError):
+        w = raw.get("weight")
+        if w is None or (isinstance(w, str) and not w.strip()):
             w = None
-        scheme.append({"weight": w, "sets": n, "reps": r})
+        else:
+            try:
+                w = float(w)
+            except (TypeError, ValueError):
+                if strict:
+                    raise HTTPException(status_code=400, detail="Вес должен быть числом")
+                w = None
+        if w is not None and (not math.isfinite(w) or w < 0 or w > DIARY_MAX_WEIGHT):
+            if strict:
+                raise HTTPException(status_code=400,
+                                    detail=f"Вес должен быть от 0 до {int(DIARY_MAX_WEIGHT)} кг")
+            w = None
+        if n < 1 or n > DIARY_MAX_SETS_PER_ROW:
+            if strict:
+                raise HTTPException(status_code=400,
+                                    detail=f"Подходов в строке — от 1 до {DIARY_MAX_SETS_PER_ROW}")
+            n = max(1, min(DIARY_MAX_SETS_PER_ROW, n))
+        if r < 0 or r > DIARY_MAX_REPS:
+            if strict:
+                raise HTTPException(status_code=400,
+                                    detail=f"Повторов — от 0 до {DIARY_MAX_REPS}")
+            r = max(0, min(DIARY_MAX_REPS, r))
+        note = raw.get("notes") or raw.get("note")
+        note = str(note).strip()[:500] if note is not None else ""
+        row = {"weight": round(w, 2) if w is not None else None,
+               "sets": n, "reps": r}
+        if note:
+            row["notes"] = note
+        # Дроп-сет: маркер ступени (1 — начали сброс, 2 — продолжение серии).
+        # Без него структура «16 кг → 10 кг без отдыха» превратилась бы в два
+        # обычных подхода и потерялась бы в истории.
+        drop = _diary_drop_marker(raw.get("drop"))
+        if drop:
+            row["drop"] = drop
+        scheme.append(row)
+    if strict:
+        _assert_drop_chain(scheme)
     return scheme
 
 
+def _diary_drop_marker(raw):
+    """Маркер дроп-сета: только 1 или 2, всё остальное — обычная группа."""
+    if isinstance(raw, bool):
+        return 2 if raw else None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val in (1, 2) else None
+
+
+def _assert_drop_chain(scheme):
+    """Дроп-цепочка должна быть целой: ступень 1 и следующая за ней ступень 2.
+
+    Одиночные маркеры (например, drop=2 без начала) снимаем молча: тренер мог
+    оставить строку после правки, и ронять запись из-за этого нельзя.
+    """
+    for i, row in enumerate(scheme):
+        nxt = scheme[i + 1] if i + 1 < len(scheme) else None
+        prev = scheme[i - 1] if i else None
+        if row.get("drop") == 1 and not (nxt and nxt.get("drop") == 2):
+            row.pop("drop", None)
+        elif row.get("drop") == 2 and not (prev and prev.get("drop") in (1, 2)):
+            row.pop("drop", None)
+    return scheme
+
+
+def _diary_date_or_400(raw) -> str:
+    """Дата записи: строго YYYY-MM-DD, без битых значений и «из будущего»."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return datetime.now(timezone.utc).date().isoformat()
+    d = _parse_date(str(raw).strip())
+    if not d:
+        raise HTTPException(status_code=400, detail="Дата должна быть в формате ГГГГ-ММ-ДД")
+    today = datetime.now(timezone.utc).date()
+    if d < date(2000, 1, 1) or d > today + timedelta(days=7):
+        raise HTTPException(status_code=400, detail="Дата вне допустимого диапазона")
+    return d.isoformat()
+
+
+def _diary_status_or_400(raw, default: Optional[str] = "finished") -> str:
+    st = (raw or default or "finished").strip().lower()
+    if st not in _DIARY_STATUSES:
+        raise HTTPException(status_code=400,
+                            detail="Статус записи должен быть in_progress или finished")
+    return st
+
+
 def _diary_exercise_card(item, order, cat):
-    """Строит карточку выполненного упражнения (status=done) для дневника."""
-    name = (item.get("name") or "").strip()
-    slug = item.get("exercise_slug")
-    match = _resolve_catalog_ex(name, slug, cat)
-    scheme = _norm_scheme(item.get("sets_scheme"))
-    lg = item.get("lift_group")
-    if lg not in ("squat", "bench", "deadlift"):
-        lg = None
-    mg = item.get("muscle_group")
-    if match and (match.get("muscle_groups") or []):
-        mg = match["muscle_groups"][0]
+    """Карточка выполненного упражнения (status=done) для дневника."""
+    raw = item if isinstance(item, dict) else item.model_dump()
+    name = (raw.get("name") or "").strip()[:120]
+    slug = raw.get("exercise_slug")
+    match = _resolve_catalog_ex(name, slug, cat, exercise_id=raw.get("exercise_id"))
+    scheme = _norm_scheme(raw.get("sets_scheme"), strict=True)
     has_weight = any(s.get("weight") for s in scheme)
-    is_acc = bool(item.get("is_accessory")) and not has_weight
+    is_acc = bool(raw.get("is_accessory")) and not has_weight
+    if not scheme and not is_acc:
+        raise HTTPException(status_code=400, detail="Укажите подходы и повторы")
+
+    cat_name = ((match or {}).get("name") or "").strip()
+    exact = bool(cat_name) and cat_name.lower() == name.lower()
+    # Синоним каталога — тоже надёжная связь: тренер написал «становка», а
+    # каталог сам объявил это синонимом «Становой тяги». Название в истории
+    # остаётся авторским, но id/slug ведут на каноническое упражнение, и
+    # статистика/карта мышц считаются по нему.
+    alias_linked = bool(match) and (cat.get("by_alias") or {}).get(
+        exercise_names.normalize_name(name)) is match
+    # Ссылку на каталог (id/slug) сохраняем только если название совпало с
+    # каталогом, это подтверждённый синоним или клиент явно выбрал упражнение
+    # (прислал id/slug). Иначе fuzzy-совпадение подменило бы название,
+    # введённое тренером, и увело статистику/карту мышц не к тому упражнению.
+    linked = match if (match and (exact or alias_linked
+                                  or raw.get("exercise_id") or slug)) else None
+    mg = _valid_muscle_group(raw.get("muscle_group"))
+    if not mg and match:
+        groups = match.get("muscle_groups") or []
+        mg = _valid_muscle_group(groups[0]) if groups else None
+    lg = raw.get("lift_group")
+    if lg not in _LIFT_GROUPS:
+        lg = None
+    rest = raw.get("rest_seconds")
+    try:
+        rest = max(0, min(900, int(rest))) if rest is not None else None
+    except (TypeError, ValueError):
+        rest = None
     pe = {
-        "exercise_id": (match or {}).get("id"),
-        "exercise_slug": (match or {}).get("slug") or slug,
-        "exercise_name": (match or {}).get("name") or name or "Упражнение",
+        "exercise_id": (linked or {}).get("id"),
+        "exercise_slug": (linked or {}).get("slug"),
+        "exercise_name": name or cat_name or "Упражнение",
         "muscle_group": mg,
         "lift_group": lg,
         "is_accessory": is_acc,
-        "rest_seconds": item.get("rest_seconds"),
+        "rest_seconds": rest,
         "sets_scheme": [] if is_acc else scheme,
         "target_sets": (sum(s["sets"] for s in scheme) or (4 if is_acc else 3)),
-        "target_reps": str(scheme[0]["reps"]) if scheme else "10",
+        "target_reps": str(scheme[0]["reps"] or 10) if scheme else "10",
     }
     card = _view_exercise(pe, {}, order, status="done")
+    # Синонимы и вариация: в истории видно, что «отведение в кроссовере» —
+    # то же упражнение, а «… в паузу» — вариация базы.
+    aliases = [str(a).strip()[:120] for a in (raw.get("name_aliases") or []) if str(a).strip()]
+    if aliases:
+        card["name_aliases"] = aliases[:10]
+    variation_of = (raw.get("variation_of") or "").strip()[:120]
+    if variation_of:
+        card["variation_of"] = variation_of
+        card["variation_label"] = (raw.get("variation_label") or "").strip()[:40] or None
+    card["comment"] = (raw.get("notes") or "").strip()[:500] or None
+    if not card["comment"]:
+        card["comment"] = _scheme_notes_summary(card.get("sets_scheme") or [])
     if not is_acc:
         logs = _expand_set_logs(card.get("sets_scheme"))
         for lgm in logs:
@@ -7312,6 +8362,258 @@ def _diary_exercise_card(item, order, cat):
         card["set_logs"] = logs
     card["filled_by"] = "athlete"
     return card
+
+
+def _scheme_notes_summary(scheme):
+    """Компактная сводка по-подходных комментариев для карточки упражнения.
+
+    «32 — 1x20 (с помощью в конце)» → «32 кг · 1×20: с помощью в конце».
+    Нужна, чтобы комментарий был виден и там, где показывается только
+    ``ex.comment`` (CoachDiaryBoard, WorkoutView).
+    """
+    parts = []
+    for row in (scheme or []):
+        note = (row.get("notes") or "").strip()
+        if not note:
+            continue
+        w = row.get("weight")
+        label = f"{w:g} кг · " if w else ""
+        parts.append(f"{label}{int(row.get('sets') or 1)}×{int(row.get('reps') or 0)}: {note}")
+    return "; ".join(parts)[:500] or None
+
+
+def _diary_cards_or_400(items, cat, actor: str = "athlete"):
+    """Вход дневника → карточки упражнений. Ошибки — 400 с контекстом упражнения."""
+    raw_items = list(items or [])[:DIARY_MAX_EXERCISES]
+    cards = []
+    for item in raw_items:
+        raw = item if isinstance(item, dict) else item.model_dump()
+        name = (raw.get("name") or "").strip()
+        if not name and not (raw.get("sets_scheme") or []):
+            continue
+        if not name:
+            raise HTTPException(status_code=400,
+                                detail="У каждого упражнения должно быть название")
+        try:
+            card = _diary_exercise_card(raw, len(cards), cat)
+        except HTTPException as exc:
+            raise HTTPException(status_code=400, detail=f"«{name}»: {exc.detail}") from exc
+        card["filled_by"] = actor
+        cards.append(card)
+    if not cards:
+        raise HTTPException(status_code=400, detail="Добавьте хотя бы одно упражнение")
+    return cards
+
+
+def _diary_rpe(value):
+    """RPE: 1..10 (или None). Некорректное значение — 400."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="RPE должен быть числом от 1 до 10")
+    if not math.isfinite(v) or v < 1 or v > 10:
+        raise HTTPException(status_code=400, detail="RPE должен быть от 1 до 10")
+    return round(v, 1)
+
+
+def _diary_title_or_default(payload_title, exs) -> str:
+    if payload_title and payload_title.strip():
+        return payload_title.strip()[:DIARY_MAX_TITLE]
+    group, _lbl = _day_group_difficulty(exs)
+    return f"Тренировка · {group}" if group else "Тренировка"
+
+
+def _diary_conflict(current) -> HTTPException:
+    """409: запись изменилась между чтением и записью (оптимистичная блокировка)."""
+    return HTTPException(status_code=409, detail={
+        "error": "version_conflict",
+        "message": "Запись уже изменена. Обновите данные и повторите.",
+        "session": _serialize_session(current) if current else None,
+    })
+
+
+def _diary_live_conflict(live: dict, actor: str) -> HTTPException:
+    """409: у спортсмена уже есть открытая day-тренировка (одна live-сессия diary)."""
+    fmt_date = (live.get("date") or "")[:10]
+    fmt_title = live.get("title") or "тренировка"
+    msg = (
+        f"Уже есть живая запись от {fmt_date} · {fmt_title}. "
+        "Продолжите её или завершите перед новой."
+        if actor == "coach" else
+        f"У вас уже есть открытая запись от {fmt_date}. "
+        "Завершите её, чтобы начать новую."
+    )
+    return HTTPException(status_code=409, detail={
+        "error": "active_diary_exists",
+        "message": msg,
+        "session_id": live.get("id"),
+        "mode": "diary",
+        "date": live.get("date"),
+        "title": live.get("title"),
+        "session": _serialize_session(live) if live.get("mode") == "diary" else None,
+    })
+
+
+async def _diary_live_other(athlete_id: int, session_id: Optional[str]) -> Optional[dict]:
+    """Открытая (in_progress) diary-тренировка атлета, кроме указанной записи.
+    
+    Проверяем ТОЛЬКО mode='diary' — plan-тренировки в in_progress не блокируют
+    дневник. Атлет может одновременно тренироваться по плану и вести дневник
+    с тренером.
+    """
+    query = {"athlete_telegram_id": athlete_id, "status": "in_progress", "mode": "diary"}
+    if session_id:
+        query["id"] = {"$ne": session_id}
+    return await db.workout_sessions.find_one(query, {"_id": 0})
+
+
+def _diary_apply_changes(s: dict, payload, profile: dict, cat: dict,
+                         actor: str, now: str):
+    """Собирает $set-поля правки записи (валидирует дату/статус/RPE/схему)."""
+    upd = {"updated_at": now, "last_event_at": now}
+    if payload.exercises is not None:
+        # Упражнения разбираем первыми: от них зависит название по умолчанию.
+        upd["exercises"] = _diary_cards_or_400(payload.exercises, cat, actor=actor)
+    if payload.date is not None:
+        upd["date"] = _diary_date_or_400(payload.date)
+    if payload.title is not None:
+        upd["title"] = _diary_title_or_default(
+            payload.title, upd.get("exercises") or (s.get("exercises") or []))
+    if payload.rpe is not None:
+        upd["rpe"] = _diary_rpe(payload.rpe)
+    if payload.notes is not None:
+        upd["notes"] = (payload.notes or "")[:2000] or None
+    if payload.status is not None:
+        st = _diary_status_or_400(payload.status)
+        upd.update(_diary_status_fields(st, now, s))
+        # Возобновление после завершения — новый отсчёт живой тренировки.
+        if st == "in_progress" and s.get("status") == "finished":
+            upd["started_at"] = now
+    merged = dict(s)
+    merged.update(upd)
+    return upd, merged
+
+
+async def _diary_apply_and_save(s: dict, payload, profile: dict, cat: dict, *,
+                                actor: str, coach_id: Optional[int] = None):
+    """Правка дневниковой записи: валидация + оптимистичная запись.
+
+    Возвращает (актуальная запись, difficulty). Бросает 400/409.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    upd, merged = _diary_apply_changes(s, payload, profile, cat, actor, now)
+    if coach_id:
+        upd["coach_telegram_id"] = coach_id
+    if payload.version is not None and int(payload.version) != int(s.get("version") or 0):
+        raise _diary_conflict(s)
+    if merged.get("status") == "in_progress" and s.get("status") != "in_progress":
+        live = await _diary_live_other(s["athlete_telegram_id"], s.get("id"))
+        if live:
+            raise _diary_live_conflict(live, actor)
+    diff = _diary_difficulty(merged, profile)
+    upd["difficulty_score"] = diff["score"]
+    upd["difficulty_category"] = diff["category"]
+    upd["difficulty_source"] = "heuristic"
+    upd["difficulty_ai"] = False
+    if payload.exercises is not None:
+        upd["difficulty_reason"] = None
+    upd["stats"] = _session_stats(merged)
+    upd["version"] = (s.get("version") or 0) + 1
+    try:
+        res = await db.workout_sessions.update_one(
+            {"id": s["id"], "version": s.get("version") or 0}, {"$set": upd})
+    except DuplicateKeyError:
+        live = await _diary_live_other(s["athlete_telegram_id"], s.get("id"))
+        raise _diary_live_conflict(live or s, actor)
+    if not res.matched_count:
+        fresh = await db.workout_sessions.find_one({"id": s["id"]}, {"_id": 0})
+        raise _diary_conflict(fresh or s)
+    fresh = await db.workout_sessions.find_one({"id": s["id"]}, {"_id": 0})
+    # Содержательные правки (упражнения/статус) пересчитывают ИИ-сложность фоном.
+    if payload.exercises is not None or payload.status is not None:
+        _schedule_ai_difficulty(s["id"], coach_id, actor)
+    return (fresh or merged), diff
+
+
+async def _diary_create_impl(*, athlete_id: int, payload, actor: str, coach_id: Optional[int],
+                             started_by: str, source_default: str,
+                             extra_fields: Optional[dict] = None,
+                             schedule_ai: bool = True):
+    """Создание дневниковой записи (общая логика атлета и тренера).
+
+    Идемпотентность: `client_key` в payload; живая запись — только одна на
+    спортсмена (409 с деталями существующей).
+    Возвращает (запись, difficulty).
+
+    `extra_fields` — поля, которые переопределяют/дополняют документ после
+    стандартной сборки (например `finished_at`/`started_at` при импорте
+    исторических записей из заметок тренера). `schedule_ai=False` — не
+    запускать фоновую ИИ-оценку сложности (массовый импорт истории).
+    """
+    profile = await _diary_profile_get(athlete_id)
+    cat = await _diary_catalog(athlete_id)
+    exs = _diary_cards_or_400(payload.exercises, cat, actor=actor)
+    status = _diary_status_or_400(payload.status)
+    now = datetime.now(timezone.utc).isoformat()
+    the_date = _diary_date_or_400(payload.date)
+    client_key = (payload.client_key or "").strip()[:64] or None
+    if client_key:
+        replay = await db.workout_sessions.find_one(
+            {"athlete_telegram_id": athlete_id, "client_key": client_key}, {"_id": 0})
+        if replay:
+            return replay, _diary_difficulty(replay, profile)
+    if status == "in_progress":
+        live = await _diary_live_other(athlete_id, None)
+        if live:
+            raise _diary_live_conflict(live, actor)
+
+    session = {
+        "id": str(uuid.uuid4()),
+        "plan_id": None, "athlete_telegram_id": athlete_id, "coach_telegram_id": coach_id,
+        "mode": "diary", "week_index": None, "day_index": None,
+        "date": the_date,
+        "title": _diary_title_or_default(payload.title, exs),
+        "paused": False,
+        "started_by": started_by, "started_at": now,
+        **_diary_status_fields(status, now),
+        "rpe": _diary_rpe(payload.rpe), "notes": (payload.notes or "")[:2000] or None,
+        "raw_input": (payload.raw_input or "")[:4000] or None,
+        "source_input": (payload.source_input or source_default)[:20],
+        "exercises": exs, "ai_feedback": None,
+        "client_key": client_key,
+        "version": 0,
+        "last_event_at": now, "created_at": now, "updated_at": now,
+    }
+    if extra_fields:
+        # Импорт истории: дата/время тренировки берутся из заметки, а не из
+        # момента импорта. Пересчитываем difficulty/stats уже по факту.
+        session.update({k: v for k, v in extra_fields.items() if v is not None})
+    diff = _diary_difficulty(session, profile)
+    session["difficulty_score"] = diff["score"]
+    session["difficulty_category"] = diff["category"]
+    session["difficulty_source"] = "heuristic"
+    session["difficulty_ai"] = False
+    session["stats"] = _session_stats(session)
+    try:
+        await db.workout_sessions.insert_one(dict(session))
+    except DuplicateKeyError:
+        if client_key:
+            replay = await db.workout_sessions.find_one(
+                {"athlete_telegram_id": athlete_id, "client_key": client_key}, {"_id": 0})
+            if replay:
+                return replay, _diary_difficulty(replay, profile)
+        live = await _diary_live_other(athlete_id, None)
+        raise _diary_live_conflict(live or session, actor)
+    await _update_avg_difficulty(athlete_id)
+    logger.info(f"Diary session created ({actor}): {session['id']} "
+                f"(athlete={athlete_id}, coach={coach_id}, status={status})")
+    await _rt_diary(coach_id, athlete_id, "diary.created", session, actor=actor)
+    # Фоновая ИИ-оценка сложности по истории весов клиента (не блокирует ответ).
+    if schedule_ai:
+        _schedule_ai_difficulty(session["id"], coach_id, actor)
+    return session, diff
 
 
 # --- Оценка сложности (детерминированная) ----------------------------------
@@ -7400,6 +8702,188 @@ def _diary_difficulty(session, profile):
             "avg_intensity": avg_int, "vs_avg_28d": delta}
 
 
+# --- ИИ-оценка сложности по истории весов клиента ---------------------------
+_DIARY_DIFFICULTY_LEVELS = ("Очень легко", "Легко", "Средне", "Тяжело", "Очень тяжело")
+
+
+def _diary_category_by_score(score) -> str:
+    """Категория сложности по баллу 0..100 (fallback-шкала, используется и эвристикой)."""
+    if score < 36:
+        return "Легко"
+    if score < 61:
+        return "Средне"
+    if score < 81:
+        return "Тяжело"
+    return "Очень тяжело"
+
+
+def _diary_difficulty_out(s: dict) -> dict:
+    """Публичный объект сложности записи (score + категория + причина + источник)."""
+    score = s.get("difficulty_score")
+    out = {"score": score}
+    cat = s.get("difficulty_category")
+    if not cat and score is not None:
+        cat = _diary_category_by_score(score)
+    if score is not None:
+        out["category"] = cat
+    if s.get("difficulty_reason"):
+        out["reason"] = s["difficulty_reason"]
+    if s.get("difficulty_ai") or s.get("difficulty_source") == "ai":
+        out["ai"] = True
+    return out
+
+
+_DIARY_DIFFICULTY_SYSTEM = (
+    "Ты — ассистент силового тренера. Оцени СЛОЖНОСТЬ конкретной тренировки "
+    "относительно ИСТОРИИ ВЕСОВ ЭТОГО ЖЕ клиента, а не по абсолютным нормам из интернета. "
+    "Клиенту и его тренеру важно: нагрузка была обычная, лёгкая, тяжёлая или запредельная ИМЕННО ДЛЯ НЕГО.\n"
+    "Сравни рабочие веса, повторы и объём (тоннаж) текущей тренировки с последними тренировками "
+    "клиента на тех же упражнениях: тяжелее ли веса, больше ли повторов/подходов, выше ли суммарный тоннаж "
+    "относительно типичного для него. Учти и профиль (опыт, цель, 1ПМ-максимумы).\n"
+    "Отвечай ТОЛЬКО валидным JSON без markdown, по схеме:\n"
+    '{"score": 42, "category": "Средне", "reason": "1-2 предложения: с чем сравнил и почему такой балл"}\n'
+    f"category — строго одно из: {', '.join(_DIARY_DIFFICULTY_LEVELS)}. "
+    "score — целое от 0 (очень легко) до 100 (запредельно тяжело). "
+    "Если история пустая — оценивай по профилю и классическим прогрессиям и отметь это в reason. "
+    "Не выдумывай данные, которых нет во входе. Краткий, конкретный reason."
+)
+
+
+def _session_weights_text(session: dict, max_ex: int = 8, max_rows: int = 3) -> str:
+    """Компактное текстовое описание упражнений сессии (вес×подходы×повторы)."""
+    lines = []
+    for e in (session.get("exercises") or [])[:max_ex]:
+        name = (e.get("exercise_name") or e.get("name") or "?")[:40]
+        scheme = e.get("sets_scheme") or []
+        rows = []
+        for srow in scheme[:max_rows]:
+            w = srow.get("weight")
+            if w is None or w == "":
+                rows.append(f"{srow.get('sets', 1)}×{srow.get('reps', 0)} без веса")
+            else:
+                rows.append(f"{w}кг × {srow.get('sets', 1)} × {srow.get('reps', 0)}")
+        if not rows:
+            rows.append("без подходов")
+        lines.append(f"- {name}: {'; '.join(rows)}")
+    return "\n".join(lines) if lines else "нет упражнений"
+
+
+async def _weight_history_context(athlete_id: int, exclude: Optional[str] = None,
+                                  limit: int = 8) -> str:
+    """Сводка последних завершённых тренировок клиента (веса по упражнениям).
+
+    Питает ИИ-оценку сложности: без истории весов оценка «сложности» была бы
+    абсолютной, а не «тяжело ли ЭТОМУ спортсмену».
+    """
+    q = {"athlete_telegram_id": athlete_id, "status": "finished"}
+    if exclude:
+        q["id"] = {"$ne": exclude}
+    docs = await db.workout_sessions.find(q, {"_id": 0}).sort(
+        [("date", -1), ("created_at", -1)]).to_list(60)
+    chunks = []
+    for sd in docs[:limit]:
+        d = _session_day(sd)
+        ttl = (sd.get("title") or "Тренировка")[:50]
+        fmtd = d.isoformat() if d else "—"
+        chunks.append(f"[{fmtd}] {ttl}:\n{_session_weights_text(sd)}")
+    return "\n\n".join(chunks) if chunks else "нет данных"
+
+
+async def _ai_estimate_difficulty(athlete_id: int, session: dict, profile: dict) -> Optional[dict]:
+    """ИИ-оценка сложности тренировки относительно истории весов клиента.
+
+    Возвращает {"score": int 0..100, "category": str, "reason": str}
+    или None при любой ошибке/недоступности ИИ (фолбэк — _diary_difficulty).
+    """
+    current = _session_weights_text(session)
+    if not current or current == "нет упражнений":
+        return None
+    try:
+        history = await _weight_history_context(athlete_id, exclude=session.get("id"))
+        user = (
+            f"{_profile_context(profile)}\n\n"
+            f"ИСТОРИЯ ВЕСОВ КЛИЕНТА (последние завершённые тренировки):\n{history}\n\n"
+            f"ТЕКУЩАЯ ТРЕНИРОВКА ДЛЯ ОЦЕНКИ:\n{current}"
+        )
+        content = await _ai_chat([
+            {"role": "system", "content": _DIARY_DIFFICULTY_SYSTEM},
+            {"role": "user", "content": user},
+        ], temperature=0.2, json_mode=True)
+        data = _extract_json(content)
+        score = int(round(float(data.get("score"))))
+        score = max(0, min(100, score))
+        cat = str(data.get("category") or "").strip()
+        if cat not in _DIARY_DIFFICULTY_LEVELS:
+            cat = _diary_category_by_score(score)
+        reason = str(data.get("reason") or "").strip()[:300]
+        return {"score": score, "category": cat, "reason": reason}
+    except Exception:
+        logger.warning("AI difficulty estimate failed (fallback to heuristic)", exc_info=True)
+        return None
+
+
+# Сессии, для которых ИИ-оценка уже запущена (не чаще одного анализа на запись).
+_AI_DIFFICULTY_BUSY: set = set()
+
+
+def _schedule_ai_difficulty(session_id: str, coach_id: Optional[int], actor: str) -> None:
+    """Запустить фоновую ИИ-оценку сложности (не чаще одного на запись одновременно)."""
+    if session_id in _AI_DIFFICULTY_BUSY:
+        return
+    _AI_DIFFICULTY_BUSY.add(session_id)
+    try:
+        asyncio.create_task(_ai_difficulty_worker(session_id, coach_id, actor))
+    except Exception:
+        _AI_DIFFICULTY_BUSY.discard(session_id)
+        logger.warning("Failed to schedule AI difficulty analysis", exc_info=True)
+
+
+async def _ai_difficulty_worker(session_id: str, coach_id: Optional[int], actor: str) -> None:
+    """Фоновая задача: пересчитать сложность записи по истории весов через ИИ.
+
+    Не виснет в ответе API: клиент сразу получает эвристику, а ИИ-оценка
+    приходит следом (realtime-событием diary.updated, actor="ai").
+    """
+    try:
+        if not _ai_muscles_enabled():
+            return
+        s = await db.workout_sessions.find_one(
+            {"id": session_id, "mode": "diary"}, {"_id": 0})
+        if not s:
+            return
+        diff = await _ai_estimate_difficulty(s["athlete_telegram_id"], s,
+                                             await _diary_profile_get(s["athlete_telegram_id"]))
+        if not diff:
+            return
+        # Не затираем результат анализа, если пользователь успел отредактировать
+        # запись, пока ИИ «думал» (version изменился).
+        res = await db.workout_sessions.update_one(
+            {"id": session_id, "version": s.get("version") or 0},
+            {"$set": {
+                "difficulty_score": diff["score"],
+                "difficulty_category": diff["category"],
+                "difficulty_reason": diff.get("reason") or None,
+                "difficulty_ai": True,
+                "difficulty_source": "ai",
+                "difficulty_analyzed_at": datetime.now(timezone.utc).isoformat(),
+            }},
+        )
+        if not res.matched_count:
+            return
+        fresh = await db.workout_sessions.find_one({"id": session_id}, {"_id": 0})
+        if not fresh:
+            return
+        try:
+            await _update_avg_difficulty(fresh["athlete_telegram_id"])
+        except Exception:
+            logger.warning("avg difficulty refresh failed after AI analysis", exc_info=True)
+        await _rt_diary(coach_id, fresh["athlete_telegram_id"], "diary.updated", fresh, actor="ai")
+    except Exception:
+        logger.warning("AI difficulty worker failed", exc_info=True)
+    finally:
+        _AI_DIFFICULTY_BUSY.discard(session_id)
+
+
 # --- Профиль агента и вспомогательные сводки --------------------------------
 async def _diary_profile_get(tgid):
     doc = await db.diary_profile.find_one({"telegram_id": tgid}, {"_id": 0})
@@ -7481,6 +8965,53 @@ def _profile_context(profile):
             f"Заметки агента: {p.get('agent_notes') or 'нет'}.")
 
 
+# --- Live-дневник: статусы, realtime, редактирование -------------------------
+_DIARY_STATUSES = ("in_progress", "finished")
+
+
+def _diary_status_fields(status: Optional[str], now: str, prev: Optional[dict] = None) -> dict:
+    """Поля статуса дневниковой сессии. in_progress — пишется «вживую»."""
+    st = status if status in _DIARY_STATUSES else ((prev or {}).get("status") or "finished")
+    finished = st == "finished"
+    prev_finished = (prev or {}).get("finished_at")
+    # Правки после тренировки не должны «обнулять» её длительность.
+    finished_at = (prev_finished or now) if finished else None
+    return {
+        "status": st,
+        "finished_at": finished_at,
+        "live_status": "completed" if finished else "on_workout",
+        "status_updated_at": now,
+    }
+
+
+async def _rt_diary(coach_id: Optional[int], athlete_id: int, event_type: str,
+                    session: dict, actor: str = "coach") -> None:
+    """Трансляция живой дневниковой тренировки обеим сторонам (комнаты user:*)."""
+    try:
+        sess = _serialize_session(session)
+        if session.get("difficulty_score") is not None:
+            sess["difficulty"] = _diary_difficulty_out(session)
+        payload = {
+            "session_id": session.get("id"),
+            "athlete_telegram_id": athlete_id,
+            "coach_telegram_id": coach_id,
+            "actor": actor,
+            "session": sess,
+        }
+        targets = {tid for tid in (coach_id, athlete_id) if tid}
+        for tid in targets:
+            await manager.broadcast(f"user:{tid}", event_type, payload)
+        if coach_id:
+            await manager.broadcast(f"user:{coach_id}", "client_status_change", {
+                "athlete_telegram_id": athlete_id,
+                "status": "on_workout" if session.get("status") == "in_progress" else "completed",
+                "session_id": session.get("id"),
+                "mode": "diary",
+            })
+    except Exception as e:
+        logger.warning(f"rt_diary broadcast failed: {e}")
+
+
 # --- CRUD дневниковых записей -----------------------------------------------
 @api_router.get("/diary/profile")
 async def diary_get_profile(current: dict = Depends(get_current_user)):
@@ -7521,37 +9052,23 @@ async def diary_put_profile(payload: DiaryProfileUpdate, current: dict = Depends
 
 @api_router.post("/diary/sessions")
 async def diary_create_session(payload: DiarySessionCreate, current: dict = Depends(get_current_user)):
+    """Создать дневниковую запись тренировки (атлет).
+
+    `status=in_progress` — живая запись; `finished` — запись после тренировки.
+    Повторный POST с тем же `client_key` идемпотентен.
+
+    Право `log_strength` проверяется так же, как при старте тренировки по
+    плану (`/sessions/start`): у офлайн-клиента силовые заполняет тренер,
+    поэтому самостоятельная запись дневника должна быть закрыта. Иначе
+    переключатель тренера «клиент заполняет сам / заполняю я» обходится
+    этим эндпоинтом.
+    """
     tgid = current["telegram_id"]
-    profile = await _diary_profile_get(tgid)
-    cat = await _diary_catalog(tgid)
-    items = [i.model_dump() for i in (payload.exercises or [])]
-    exs = [_diary_exercise_card(it, idx, cat) for idx, it in enumerate(items)]
-    exs = [e for e in exs if e.get("exercise_name")]
-    if not exs:
-        raise HTTPException(status_code=400, detail="Добавьте хотя бы одно упражнение")
-    now = datetime.now(timezone.utc).isoformat()
-    the_date = payload.date or datetime.now(timezone.utc).date().isoformat()
-    group, _diff_lbl = _day_group_difficulty(exs)
-    default_title = f"Тренировка · {group}" if group else "Тренировка"
-    session = {
-        "id": str(uuid.uuid4()),
-        "plan_id": None, "athlete_telegram_id": tgid, "coach_telegram_id": None,
-        "mode": "diary", "week_index": None, "day_index": None,
-        "date": the_date, "title": (payload.title or default_title)[:80],
-        "status": "finished", "paused": False,
-        "started_by": "athlete", "started_at": now, "finished_at": now,
-        "rpe": payload.rpe, "notes": payload.notes,
-        "raw_input": payload.raw_input, "source_input": payload.source_input or "quick",
-        "exercises": exs, "ai_feedback": None,
-        "version": 0,
-        "last_event_at": now, "created_at": now, "updated_at": now,
-    }
-    diff = _diary_difficulty(session, profile)
-    session["difficulty_score"] = diff["score"]
-    session["stats"] = _session_stats(session)
-    await db.workout_sessions.insert_one(dict(session))
-    await _update_avg_difficulty(tgid)
-    logger.info(f"Diary session created: {session['id']} (tg={tgid}) score={diff['score']}")
+    _assert_can_selffill_strength(current, tgid)
+    coach_id = await _resolve_athlete_coach(tgid)
+    session, diff = await _diary_create_impl(
+        athlete_id=tgid, payload=payload, actor="athlete", coach_id=coach_id,
+        started_by="athlete", source_default="quick")
     out = _serialize_session(session)
     out["difficulty"] = diff
     return out
@@ -7562,21 +9079,23 @@ async def diary_list_sessions(from_: Optional[str] = Query(default=None, alias="
                               to: Optional[str] = None, limit: int = 50,
                               current: dict = Depends(get_current_user)):
     tgid = current["telegram_id"]
-    docs = await db.workout_sessions.find(
-        {"athlete_telegram_id": tgid, "mode": "diary"}, {"_id": 0}
-    ).sort("date", -1).to_list(min(200, max(1, limit)))
+    date_filter = {"athlete_telegram_id": tgid, "mode": "diary"}
     fr = _parse_date(from_) if from_ else None
     tt = _parse_date(to) if to else None
+    if fr or tt:
+        date_filter["date"] = {}
+        if fr:
+            date_filter["date"]["$gte"] = fr.isoformat()
+        if tt:
+            date_filter["date"]["$lte"] = tt.isoformat()
+    docs = await db.workout_sessions.find(
+        date_filter, {"_id": 0}
+    ).sort([("date", -1), ("created_at", -1)]).to_list(min(200, max(1, limit)))
     out = []
     for s in docs:
-        d = _session_day(s)
-        if fr and d and d < fr:
-            continue
-        if tt and d and d > tt:
-            continue
         item = _serialize_session(s)
         if s.get("difficulty_score") is not None:
-            item["difficulty"] = {"score": s.get("difficulty_score")}
+            item["difficulty"] = _diary_difficulty_out(s)
         out.append(item)
     return out
 
@@ -7588,7 +9107,10 @@ async def diary_get_session(session_id: str, current: dict = Depends(get_current
         raise HTTPException(status_code=404, detail="Запись не найдена")
     if s.get("athlete_telegram_id") != current["telegram_id"]:
         raise HTTPException(status_code=403, detail="Нет доступа к этой записи")
-    return _serialize_session(s)
+    out = _serialize_session(s)
+    if s.get("difficulty_score") is not None:
+        out["difficulty"] = _diary_difficulty_out(s)
+    return out
 
 
 @api_router.patch("/diary/sessions/{session_id}")
@@ -7600,30 +9122,16 @@ async def diary_update_session(session_id: str, payload: DiarySessionUpdate,
     tgid = current["telegram_id"]
     if s.get("athlete_telegram_id") != tgid:
         raise HTTPException(status_code=403, detail="Нет доступа к этой записи")
+    # Симметрично созданию: без права log_strength атлет не правит силовую
+    # запись сам (её ведёт тренер). Уже сохранённые данные остаются читаемыми.
+    _assert_can_selffill_strength(current, s.get("athlete_telegram_id"))
     profile = await _diary_profile_get(tgid)
-    upd = {"updated_at": datetime.now(timezone.utc).isoformat()}
-    if payload.date is not None:
-        upd["date"] = payload.date
-    if payload.title is not None:
-        upd["title"] = payload.title[:80]
-    if payload.rpe is not None:
-        upd["rpe"] = payload.rpe
-    if payload.notes is not None:
-        upd["notes"] = payload.notes
-    if payload.exercises is not None:
-        cat = await _diary_catalog(tgid)
-        items = [i.model_dump() for i in payload.exercises]
-        exs = [_diary_exercise_card(it, idx, cat) for idx, it in enumerate(items)]
-        upd["exercises"] = [e for e in exs if e.get("exercise_name")]
-    merged = dict(s)
-    merged.update(upd)
-    diff = _diary_difficulty(merged, profile)
-    upd["difficulty_score"] = diff["score"]
-    upd["stats"] = _session_stats(merged)
-    await db.workout_sessions.update_one({"id": session_id}, {"$set": upd})
-    await _update_avg_difficulty(tgid)
-    s2 = await db.workout_sessions.find_one({"id": session_id}, {"_id": 0})
-    out = _serialize_session(s2)
+    cat = await _diary_catalog(tgid)
+    saved, diff = await _diary_apply_and_save(
+        s, payload, profile, cat, actor="athlete")
+    coach_id = (saved or {}).get("coach_telegram_id") or await _resolve_athlete_coach(tgid)
+    await _rt_diary(coach_id, tgid, "diary.updated", saved, actor="athlete")
+    out = _serialize_session(saved)
     out["difficulty"] = diff
     return out
 
@@ -7637,6 +9145,12 @@ async def diary_delete_session(session_id: str, current: dict = Depends(get_curr
         raise HTTPException(status_code=403, detail="Нет доступа к этой записи")
     await db.workout_sessions.delete_one({"id": session_id})
     await _update_avg_difficulty(current["telegram_id"])
+    coach_id = s.get("coach_telegram_id")
+    for tid in {t for t in (current["telegram_id"], coach_id) if t}:
+        await manager.broadcast(f"user:{tid}", "diary.deleted", {
+            "session_id": session_id, "athlete_telegram_id": current["telegram_id"],
+            "coach_telegram_id": coach_id, "actor": "athlete",
+        })
     return {"ok": True}
 
 
@@ -7644,57 +9158,102 @@ async def diary_delete_session(session_id: str, current: dict = Depends(get_curr
 async def coach_create_diary_session(coach_id: int, athlete_id: int,
                                      payload: DiarySessionCreate,
                                      current: dict = Depends(get_current_user)):
-    """Тренер создаёт дневниковую запись тренировки за подопечного."""
+    """Тренер создаёт дневниковую запись тренировки за подопечного.
+
+    `status=in_progress` — открывает живую запись (в реальном времени);
+    `finished` (по умолчанию) — сохраняет уже проведённую тренировку.
+    """
     tgid = current["telegram_id"]
     if tgid != coach_id:
         raise HTTPException(status_code=403, detail="Нет доступа")
     _assert_coach_mode(current)
-    # Проверяем, что тренер связан с этим спортсменом
-    link = await db.coach_links.find_one({
-        "coach_telegram_id": coach_id,
-        "athlete_telegram_id": athlete_id,
-        "status": "active",
-    })
-    if not link:
-        raise HTTPException(status_code=403, detail="Этот спортсмен не ваш подопечный")
-
-    profile = await _diary_profile_get(athlete_id)
-    cat = await _diary_catalog(athlete_id)
-    items = [i.model_dump() for i in (payload.exercises or [])]
-    exs = [_diary_exercise_card(it, idx, cat) for idx, it in enumerate(items)]
-    exs = [e for e in exs if e.get("exercise_name")]
-    if not exs:
-        raise HTTPException(status_code=400, detail="Добавьте хотя бы одно упражнение")
-    now = datetime.now(timezone.utc).isoformat()
-    the_date = payload.date or datetime.now(timezone.utc).date().isoformat()
-    group, _diff_lbl = _day_group_difficulty(exs)
-    default_title = f"Тренировка · {group}" if group else "Тренировка"
-    session = {
-        "id": str(uuid.uuid4()),
-        "plan_id": None, "athlete_telegram_id": athlete_id, "coach_telegram_id": coach_id,
-        "mode": "diary", "week_index": None, "day_index": None,
-        "date": the_date, "title": (payload.title or default_title)[:80],
-        "status": "finished", "paused": False,
-        "started_by": "coach", "started_at": now, "finished_at": now,
-        "rpe": payload.rpe, "notes": payload.notes,
-        "raw_input": payload.raw_input, "source_input": payload.source_input or "coach_diary",
-        "exercises": exs, "ai_feedback": None,
-        "version": 0,
-        "last_event_at": now, "created_at": now, "updated_at": now,
-    }
-    diff = _diary_difficulty(session, profile)
-    session["difficulty_score"] = diff["score"]
-    session["stats"] = _session_stats(session)
-    await db.workout_sessions.insert_one(dict(session))
-    await _update_avg_difficulty(athlete_id)
-    logger.info(f"Coach diary session created: {session['id']} (coach={coach_id}, athlete={athlete_id})")
+    await _get_user_or_404(athlete_id)
+    await _assert_coach_of(coach_id, athlete_id)
+    session, diff = await _diary_create_impl(
+        athlete_id=athlete_id, payload=payload, actor="coach", coach_id=coach_id,
+        started_by="coach", source_default="coach_diary")
     out = _serialize_session(session)
     out["difficulty"] = diff
     return out
 
 
+@api_router.get("/coach/{coach_id}/clients/{athlete_id}/diary/active")
+async def coach_active_diary_session(coach_id: int, athlete_id: int,
+                                     current: dict = Depends(get_current_user)):
+    """Текущая живая дневниковая запись подопечного (или null)."""
+    if current["telegram_id"] != coach_id:
+        raise HTTPException(status_code=403, detail="Нет доступа")
+    _assert_coach_mode(current)
+    await _get_user_or_404(athlete_id)
+    await _assert_coach_of(coach_id, athlete_id)
+    s = await db.workout_sessions.find_one(
+        {"athlete_telegram_id": athlete_id, "mode": "diary", "status": "in_progress"},
+        {"_id": 0}, sort=[("created_at", -1)],
+    )
+    if not s:
+        return None
+    out = _serialize_session(s)
+    if s.get("difficulty_score") is not None:
+        out["difficulty"] = _diary_difficulty_out(s)
+    return out
+
+
+@api_router.patch("/coach/{coach_id}/clients/{athlete_id}/diary/{session_id}")
+async def coach_update_diary_session(coach_id: int, athlete_id: int, session_id: str,
+                                     payload: DiarySessionUpdate,
+                                     current: dict = Depends(get_current_user)):
+    """Тренер меняет дневниковую запись — во время или после тренировки.
+
+    Можно править упражнения/подходы/заметки и переключать статус
+    (`in_progress` ↔ `finished`), поэтому запись не «застывает» после старта.
+    """
+    if current["telegram_id"] != coach_id:
+        raise HTTPException(status_code=403, detail="Нет доступа")
+    _assert_coach_mode(current)
+    await _get_user_or_404(athlete_id)
+    await _assert_coach_of(coach_id, athlete_id)
+    s = await db.workout_sessions.find_one(
+        {"id": session_id, "mode": "diary", "athlete_telegram_id": athlete_id}, {"_id": 0})
+    if not s:
+        raise HTTPException(status_code=404, detail="Запись не найдена")
+
+    profile = await _diary_profile_get(athlete_id)
+    cat = await _diary_catalog(athlete_id)
+    saved, diff = await _diary_apply_and_save(
+        s, payload, profile, cat, actor="coach", coach_id=coach_id)
+    logger.info(f"Coach diary session updated: {session_id} "
+                f"(coach={coach_id}, athlete={athlete_id})")
+    await _rt_diary(coach_id, athlete_id, "diary.updated", saved, actor="coach")
+    out = _serialize_session(saved)
+    out["difficulty"] = diff
+    return out
+
+
+@api_router.delete("/coach/{coach_id}/clients/{athlete_id}/diary/{session_id}")
+async def coach_delete_diary_session(coach_id: int, athlete_id: int, session_id: str,
+                                     current: dict = Depends(get_current_user)):
+    if current["telegram_id"] != coach_id:
+        raise HTTPException(status_code=403, detail="Нет доступа")
+    _assert_coach_mode(current)
+    await _get_user_or_404(athlete_id)
+    await _assert_coach_of(coach_id, athlete_id)
+    res = await db.workout_sessions.delete_one(
+        {"id": session_id, "mode": "diary", "athlete_telegram_id": athlete_id})
+    if not res.deleted_count:
+        raise HTTPException(status_code=404, detail="Запись не найдена")
+    await _update_avg_difficulty(athlete_id)
+    for tid in {t for t in (coach_id, athlete_id) if t}:
+        await manager.broadcast(f"user:{tid}", "diary.deleted", {
+            "session_id": session_id, "athlete_telegram_id": athlete_id,
+            "coach_telegram_id": coach_id, "actor": "coach",
+        })
+    return {"ok": True}
+
+
 @api_router.get("/coach/{coach_id}/diary/{athlete_id}/history")
 async def coach_list_diary_sessions(coach_id: int, athlete_id: int,
+                                    from_: Optional[str] = Query(default=None, alias="from"),
+                                    to: Optional[str] = None,
                                     limit: int = 50,
                                     current: dict = Depends(get_current_user)):
     """Тренер получает историю дневниковых записей подопечного."""
@@ -7702,24 +9261,2393 @@ async def coach_list_diary_sessions(coach_id: int, athlete_id: int,
     if tgid != coach_id:
         raise HTTPException(status_code=403, detail="Нет доступа")
     _assert_coach_mode(current)
-    link = await db.coach_links.find_one({
-        "coach_telegram_id": coach_id,
-        "athlete_telegram_id": athlete_id,
-        "status": "active",
-    })
-    if not link:
-        raise HTTPException(status_code=403, detail="Этот спортсмен не ваш подопечный")
+    await _get_user_or_404(athlete_id)
+    await _assert_coach_of(coach_id, athlete_id)
 
+    date_filter = {"athlete_telegram_id": athlete_id, "mode": "diary"}
+    fr = _parse_date(from_) if from_ else None
+    tt = _parse_date(to) if to else None
+    if fr or tt:
+        date_filter["date"] = {}
+        if fr:
+            date_filter["date"]["$gte"] = fr.isoformat()
+        if tt:
+            date_filter["date"]["$lte"] = tt.isoformat()
     docs = await db.workout_sessions.find(
-        {"athlete_telegram_id": athlete_id, "mode": "diary"}, {"_id": 0}
-    ).sort("date", -1).to_list(min(200, max(1, limit)))
+        date_filter, {"_id": 0}
+    ).sort([("date", -1), ("created_at", -1)]).to_list(min(200, max(1, limit)))
     out = []
     for s in docs:
         item = _serialize_session(s)
         if s.get("difficulty_score") is not None:
-            item["difficulty"] = {"score": s.get("difficulty_score")}
+            item["difficulty"] = _diary_difficulty_out(s)
         out.append(item)
     return {"sessions": out}
+
+
+# ============================================================================
+# Автоматический подбор плана (автоплан)
+# ============================================================================
+# Идея: тренеру не нужно вручную собирать программу «с нуля». Алгоритм смотрит
+# фактическую историю подопечного (включая записи дневника), находит освоенные
+# упражнения и их рабочие веса, добавляет ещё не освоенные упражнения под
+# отстающие группы и раскладывает всё по неделям с выбранной периодизацией.
+# Прогрессия весов считается от последнего фактического веса, а не «из воздуха».
+
+_AUTO_GROUP_LABELS = {"Н": "Ноги", "Г": "Грудь", "С": "Спина", "П": "Плечи", "Р": "Руки", "К": "Кор"}
+_AUTO_GROUP_MUSCLES = {
+    "Н": ("legs", "quads", "hamstrings", "glutes", "calves"),
+    "Г": ("chest",),
+    "С": ("back", "lats", "upper_back"),
+    "П": ("shoulders",),
+    "Р": ("biceps", "triceps"),
+    "К": ("core",),
+}
+_AUTO_DEFAULT_TARGET_SETS = {"Н": 12, "Г": 10, "С": 12, "П": 8, "Р": 8, "К": 6}
+_AUTO_GOAL_LABELS = {
+    "hypertrophy": "Гипертрофия", "strength": "Сила",
+    "powerlifting": "Пауэрлифтинг", "general": "ОФП",
+}
+_AUTO_PERIOD_LABELS = {
+    "linear": "Линейная", "undulating": "Волнообразная", "block": "Блочная",
+}
+# Сплиты по числу тренировочных дней: (фокус дня, заголовок).
+_AUTO_SPLITS = {
+    2: [("full_a", "Всё тело A"), ("full_b", "Всё тело B")],
+    3: [("full_a", "Всё тело A"), ("full_b", "Всё тело B"), ("full_c", "Всё тело C")],
+    4: [("upper_a", "Верх A"), ("lower_a", "Низ A"), ("upper_b", "Верх B"), ("lower_b", "Низ B")],
+    5: [("push", "Жим"), ("pull", "Тяга"), ("legs", "Ноги"), ("upper_a", "Верх"), ("lower_a", "Низ")],
+    6: [("push", "Жим"), ("pull", "Тяга"), ("legs", "Ноги"),
+        ("push", "Жим B"), ("pull", "Тяга B"), ("legs", "Ноги B")],
+}
+# Слоты дня: (мышечная группа, категория). Последний слот — «запасной»,
+# именно в него по возможности ставим новое (не освоенное) упражнение.
+_AUTO_FOCUS_SLOTS = {
+    "full_a": [("legs", "compound"), ("chest", "compound"), ("back", "compound"),
+               ("shoulders", "isolation"), ("core", "isolation")],
+    "full_b": [("back", "compound"), ("legs", "compound"), ("shoulders", "compound"),
+               ("biceps", "isolation"), ("triceps", "isolation")],
+    "full_c": [("legs", "compound"), ("chest", "compound"), ("back", "isolation"),
+               ("core", "isolation"), ("glutes", "isolation")],
+    "upper_a": [("chest", "compound"), ("back", "compound"), ("shoulders", "compound"),
+                ("triceps", "isolation"), ("biceps", "isolation")],
+    "upper_b": [("back", "compound"), ("chest", "compound"), ("shoulders", "isolation"),
+                ("biceps", "isolation"), ("triceps", "isolation")],
+    "lower_a": [("legs", "compound"), ("hamstrings", "compound"), ("glutes", "isolation"),
+                ("calves", "isolation"), ("core", "isolation")],
+    "lower_b": [("legs", "compound"), ("glutes", "compound"), ("hamstrings", "isolation"),
+                ("calves", "isolation"), ("core", "isolation")],
+    "push": [("chest", "compound"), ("shoulders", "compound"), ("chest", "isolation"),
+             ("triceps", "isolation"), ("core", "isolation")],
+    "pull": [("back", "compound"), ("back", "isolation"), ("biceps", "isolation"),
+             ("core", "isolation"), ("shoulders", "isolation")],
+    "legs": [("legs", "compound"), ("hamstrings", "compound"), ("glutes", "isolation"),
+             ("calves", "isolation"), ("core", "isolation")],
+}
+_AUTO_ALLOWED_EQUIPMENT = {
+    "gym": None,
+    "barbell_home": {"barbell", "dumbbell", "bodyweight"},
+    "dumbbells": {"dumbbell", "bodyweight", "cable"},
+    "bodyweight": {"bodyweight"},
+}
+
+
+def _auto_default_days(n: int) -> List[int]:
+    n = max(1, min(6, int(n or 3)))
+    table = {1: [3], 2: [2, 5], 3: [1, 3, 5], 4: [1, 2, 4, 5],
+             5: [1, 2, 3, 5, 6], 6: [1, 2, 3, 4, 5, 6]}
+    return table[n]
+
+
+def _auto_round_weight(w):
+    if w is None:
+        return None
+    try:
+        w = float(w)
+    except (TypeError, ValueError):
+        return None
+    if w <= 0:
+        return None
+    return round(round(w / 2.5) * 2.5, 1)
+
+
+def _auto_is_bodyweight(ex: dict, cat_ex: Optional[dict] = None) -> bool:
+    if (cat_ex or {}).get("weight_type") == "bodyweight":
+        return True
+    if (cat_ex or {}).get("equipment") == "bodyweight":
+        return True
+    return (ex.get("exercise_slug") or "") in ("pull-up", "plank", "hanging-leg-raise", "dips")
+
+
+def _auto_exercise_weights(ex: dict) -> tuple:
+    """(последний верхний вес, лучший расчётный 1ПМ, повторы верхнего подхода)."""
+    best_1rm, last_weight, last_reps = None, None, None
+    scheme = list(ex.get("sets_scheme") or [])
+    if not any(s.get("weight") for s in scheme):
+        # В схеме бывают только цели без веса — берём фактически выполненные подходы.
+        scheme = [{"weight": lg.get("weight"), "sets": 1, "reps": lg.get("reps")}
+                  for lg in (ex.get("set_logs") or []) if lg.get("done")]
+    for s in scheme:
+        w = s.get("weight")
+        if not w:
+            continue
+        try:
+            w = float(w)
+        except (TypeError, ValueError):
+            continue
+        r = int(s.get("reps") or 0)
+        if last_weight is None or w >= last_weight:
+            last_weight = w
+            last_reps = r or last_reps
+        est = _est_1rm(w, s.get("percent_1rm"), r)
+        if est and (best_1rm is None or est > best_1rm):
+            best_1rm = est
+    return last_weight, best_1rm, last_reps
+
+
+async def _auto_history(athlete_id: int, days: int = 180) -> dict:
+    """Сводка фактической истории: упражнения, освоенность, веса, объём по группам."""
+    since = (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+    docs = await db.workout_sessions.find(
+        {"athlete_telegram_id": athlete_id, "status": "finished"},
+        {"_id": 0},
+    ).to_list(1000)
+    docs = [s for s in docs if (_session_day(s) and _session_day(s).isoformat() >= since)]
+    docs.sort(key=lambda s: (_session_day(s) or date.min).isoformat())
+
+    history = {}
+    volume = {k: 0 for k in _AUTO_GROUP_LABELS}
+    for s in docs:
+        day = _session_day(s)
+        for ex in (s.get("exercises") or []):
+            if ex.get("status") not in (None, "done"):
+                continue
+            name = (ex.get("exercise_name") or "").strip()
+            slug = ex.get("exercise_slug")
+            if not name and not slug:
+                continue
+            key = slug or name.lower()
+            last_weight, best_1rm, last_reps = _auto_exercise_weights(ex)
+            item = history.setdefault(key, {
+                "key": key, "name": name or slug, "slug": slug,
+                "muscle_group": ex.get("muscle_group"),
+                "lift_group": ex.get("lift_group"),
+                "count": 0, "last_date": None, "last_weight": None,
+                "best_1rm": None, "last_reps": None,
+                "is_bodyweight": _auto_is_bodyweight(ex),
+            })
+            item["count"] += 1
+            item["last_date"] = day.isoformat() if day else None
+            item["name"] = name or item["name"]
+            if ex.get("muscle_group"):
+                item["muscle_group"] = ex.get("muscle_group")
+            if last_weight is not None:
+                item["last_weight"] = last_weight
+            if best_1rm is not None:
+                item["best_1rm"] = max(item.get("best_1rm") or 0, best_1rm)
+            if last_reps:
+                item["last_reps"] = last_reps
+            ltr = ex.get("muscle_letter") or muscle_letter(ex.get("muscle_group"))
+            if ltr:
+                volume[ltr] = volume.get(ltr, 0) + (_performed_sets(ex) or 1)
+
+    # Объём за последние 14 дней — для поиска отстающих групп.
+    since14 = (datetime.now(timezone.utc).date() - timedelta(days=13)).isoformat()
+    volume14 = {k: 0 for k in _AUTO_GROUP_LABELS}
+    for s in docs:
+        d = _session_day(s)
+        if not d or d.isoformat() < since14:
+            continue
+        for ltr, n in _muscle_sets(s.get("exercises") or []).items():
+            if ltr in volume14:
+                volume14[ltr] += n
+    return {"sessions": docs, "exercises": history, "volume": volume, "volume14": volume14}
+
+
+def _auto_progress_specs(weeks: int, mode: str, deload_every: int,
+                         goal: str, experience: str) -> List[dict]:
+    """Недельная периодизация: подходы/повторы/%1ПМ + множитель рабочего веса."""
+    weeks = max(2, min(16, int(weeks or 4)))
+    mode = mode if mode in _AUTO_PERIOD_LABELS else "linear"
+    specs = []
+    for wi in range(1, weeks + 1):
+        if mode == "linear":
+            p = (wi - 1) / max(1, weeks - 1)
+            spec = {"label": "Линейная", "sets": 4, "reps": int(round(8 - 3 * p)),
+                    "pct": round(0.70 + 0.15 * p, 2), "mult": round(0.97 + 0.05 * p, 3)}
+        elif mode == "undulating":
+            cycle = [
+                {"label": "Объём", "sets": 4, "reps": 10, "pct": 0.70, "mult": 0.98},
+                {"label": "Сила", "sets": 5, "reps": 5, "pct": 0.85, "mult": 1.05},
+                {"label": "Плотность", "sets": 3, "reps": 12, "pct": 0.65, "mult": 0.92},
+                {"label": "Интенсивность", "sets": 4, "reps": 6, "pct": 0.80, "mult": 1.02},
+            ]
+            spec = dict(cycle[(wi - 1) % 4])
+        else:  # block
+            accum = max(1, round(weeks * 0.5))
+            intens = max(0, round(weeks * 0.3))
+            if wi <= accum:
+                spec = {"label": "Накопление", "sets": 4, "reps": 10,
+                        "pct": 0.68, "mult": round(0.95 + 0.01 * wi, 3)}
+            elif wi <= accum + intens:
+                spec = {"label": "Интенсификация", "sets": 4, "reps": 6,
+                        "pct": 0.80, "mult": round(1.01 + 0.01 * (wi - accum), 3)}
+            else:
+                spec = {"label": "Реализация", "sets": 3, "reps": 3,
+                        "pct": 0.90, "mult": 1.06}
+        is_deload = bool(deload_every and wi % int(deload_every) == 0
+                         and wi not in (1, weeks))
+        if is_deload:
+            spec = {"label": "Разгрузка", "sets": 2, "reps": 10, "pct": 0.60, "mult": 0.82}
+        spec["week"] = wi
+        spec["is_deload"] = is_deload
+        specs.append(spec)
+
+    # Поправки под цель/опыт.
+    for spec in specs:
+        if goal == "strength":
+            spec["reps"] = max(2, spec["reps"] - 2)
+            spec["sets"] = min(6, spec["sets"] + 1)
+            spec["pct"] = round(min(0.95, spec["pct"] + 0.04), 2)
+        elif goal == "powerlifting":
+            spec["reps"] = max(2, spec["reps"] - 1)
+            spec["pct"] = round(min(0.95, spec["pct"] + 0.02), 2)
+        elif goal == "general":
+            spec["reps"] = spec["reps"] + 2
+            spec["sets"] = max(2, spec["sets"] - 1)
+            spec["pct"] = round(max(0.5, spec["pct"] - 0.05), 2)
+        if experience == "beginner":
+            spec["sets"] = max(2, spec["sets"] - 1)
+            spec["mult"] = round(spec["mult"] - 0.02, 3)
+        elif experience == "advanced":
+            spec["sets"] = min(6, spec["sets"] + 1)
+    return specs
+
+
+async def _auto_catalog_index(athlete_id: int) -> dict:
+    cat = await _diary_catalog(athlete_id)
+    by_name = cat.get("by_name") or {}
+    profile = await _diary_profile_get(athlete_id)
+    return {"list": list(by_name.values()), "by_name": by_name,
+            "by_slug": cat.get("by_slug") or {}, "names": cat.get("names") or [],
+            "profile": profile or {}}
+
+
+def _auto_equipment_ok(cat_ex: dict, equipment: str) -> bool:
+    allowed = _AUTO_ALLOWED_EQUIPMENT.get(equipment or "gym")
+    if not allowed:
+        return True
+    return (cat_ex.get("equipment") or "bodyweight") in allowed
+
+
+def _auto_group_of_history(item: dict, cat_idx: dict) -> Optional[str]:
+    mg = item.get("muscle_group")
+    if mg:
+        return mg
+    cat_ex = cat_idx["by_slug"].get(item.get("slug")) or cat_idx["by_name"].get((item.get("name") or "").lower())
+    if cat_ex and cat_ex.get("muscle_groups"):
+        return cat_ex["muscle_groups"][0]
+    return None
+
+
+def _auto_select_template_days(days_per_week: int, new_per_week: int,
+                               history: dict, cat_idx: dict,
+                               lagging: List[str], goal: str = "hypertrophy") -> tuple:
+    """Собирает шаблон недели: освоенные упражнения + новые под отстающие группы."""
+    n = max(2, min(6, int(days_per_week or 3)))
+    split = _AUTO_SPLITS.get(n) or _AUTO_SPLITS[3]
+    profile = cat_idx.get("profile") or {}
+    equipment = profile.get("equipment") or "gym"
+    dislikes = {str(x).strip().lower() for x in (profile.get("preferences") or {}).get("dislikes") or []}
+    learned = {k: v for k, v in history.items() if (v.get("count") or 0) >= 2}
+    learning = {k: v for k, v in history.items() if (v.get("count") or 0) == 1}
+
+    learned_by_group, new_by_group = {}, {}
+    for item in learned.values():
+        g = _auto_group_of_history(item, cat_idx)
+        if g:
+            learned_by_group.setdefault(g, []).append(item)
+    for g in learned_by_group:
+        learned_by_group[g].sort(key=lambda x: ((x.get("last_date") or ""), x.get("count") or 0), reverse=True)
+
+    for cat_ex in cat_idx["list"]:
+        if not _auto_equipment_ok(cat_ex, equipment):
+            continue
+        name = (cat_ex.get("name") or "").strip()
+        if name.lower() in dislikes:
+            continue
+        slug = cat_ex.get("slug")
+        if (slug in learned) or (name.lower() in learned):
+            continue
+        group = (cat_ex.get("muscle_groups") or [None])[0]
+        if not group:
+            continue
+        entry = {
+            "name": name, "slug": slug, "muscle_group": group,
+            "category": cat_ex.get("category") or "compound",
+            "equipment": cat_ex.get("equipment"),
+            "is_bodyweight": (cat_ex.get("weight_type") == "bodyweight"
+                              or cat_ex.get("equipment") == "bodyweight"),
+        }
+        # Уже пробовал 1 раз — считаем «изучаемым», но всё равно новым для плана.
+        if slug in learning or name.lower() in learning:
+            entry["learning"] = True
+        new_by_group.setdefault(group, []).append(entry)
+    for g in new_by_group:
+        new_by_group[g].sort(key=lambda x: (x["category"] != "compound", x["name"]))
+
+    lagging_set = set(lagging or [])
+    new_choices, new_seen = [], set()
+    for group in list(lagging) + list(new_by_group.keys()):
+        if len(new_choices) >= max(0, int(new_per_week or 0)):
+            break
+        for ex in new_by_group.get(group, []):
+            if ex["slug"] in new_seen:
+                continue
+            new_seen.add(ex["slug"])
+            new_choices.append(ex)
+            break
+    # Если отстающих групп мало — доберём лучшие новые compound.
+    if len(new_choices) < max(0, int(new_per_week or 0)):
+        for group in new_by_group:
+            for ex in new_by_group[group]:
+                if len(new_choices) >= max(0, int(new_per_week or 0)):
+                    break
+                if ex["slug"] not in new_seen:
+                    new_seen.add(ex["slug"])
+                    new_choices.append(ex)
+    # Новинки — в первую очередь в дни отстающих групп.
+    def day_priority(day_focus):
+        groups = {g for g, _c in _AUTO_FOCUS_SLOTS.get(day_focus, [])}
+        return 0 if groups & lagging_set else 1
+    ordered_days = sorted(range(n), key=lambda i: day_priority(split[i][0]))
+    new_by_day = {}
+    for i, ex in enumerate(new_choices):
+        new_by_day[ordered_days[i % n]] = ex
+
+    template_days = []
+    # Одно и то же упражнение можно ставить в неделю дважды (например, присед
+    # в двух тренировках), но не больше — иначе день «схлопывается».
+    used_counts = {}
+    def week_uses(key):
+        return used_counts.get(key, 0)
+
+    for di, (focus, title) in enumerate(split):
+        slots = _AUTO_FOCUS_SLOTS.get(focus, _AUTO_FOCUS_SLOTS["full_a"])
+        force_new = new_by_day.get(di)
+        day_used = set()
+        picked = []
+        for si, (group, category) in enumerate(slots):
+            cand = None
+            if force_new and si == 0 and group == force_new.get("muscle_group") \
+                    and force_new["slug"] not in day_used and week_uses(force_new["slug"]) == 0:
+                cand = force_new
+            if cand is None:
+                pool = [x for x in learned_by_group.get(group, [])
+                        if x["key"] not in day_used and week_uses(x["key"]) < 2]
+                if not pool:
+                    pool = [x for g2 in _AUTO_GROUP_MUSCLES.get(
+                        next((l for l, ms in _AUTO_GROUP_MUSCLES.items() if group in ms), ""), [])
+                        for x in learned_by_group.get(g2, [])
+                        if x["key"] not in day_used and week_uses(x["key"]) < 2]
+                if pool:
+                    # Силовые цели — держим ключевые движения дважды в неделю,
+                    # объёмные — разнообразим упражнения внутри недели.
+                    if goal in ("strength", "powerlifting"):
+                        pool.sort(key=lambda x: (-int(x.get("count") or 0), week_uses(x["key"])))
+                    else:
+                        pool.sort(key=lambda x: (week_uses(x["key"]), -int(x.get("count") or 0)))
+                    hist_item = pool[0]
+                    cat_ex = (cat_idx["by_slug"].get(hist_item.get("slug"))
+                              or cat_idx["by_name"].get((hist_item.get("name") or "").lower()) or {})
+                    cand = {
+                        "name": hist_item["name"], "slug": hist_item.get("slug"),
+                        "muscle_group": _auto_group_of_history(hist_item, cat_idx) or group,
+                        "category": cat_ex.get("category") or "compound",
+                        "equipment": cat_ex.get("equipment"),
+                        "is_bodyweight": _auto_is_bodyweight(hist_item, cat_ex),
+                        "history": hist_item,
+                    }
+            if cand is None:
+                # Нет истории по группе — пробуем новое упражнение этой группы.
+                new_pool = [x for x in new_by_group.get(group, [])
+                            if x["slug"] not in day_used and week_uses(x["slug"]) == 0]
+                if new_pool:
+                    cand = new_pool[0]
+                    cand["is_new"] = True
+            if cand is None:
+                continue
+            key = cand.get("slug") or cand["name"].lower()
+            if key in day_used:
+                continue
+            day_used.add(key)
+            used_counts[key] = week_uses(key) + 1
+            picked.append({"exercise": cand, "category": category,
+                           "slot_group": group,
+                           "is_new": bool(cand.get("is_new") or cand.get("history") is None)})
+        # Новинку ставим в конец дня, если её группа не совпала ни с одним слотом.
+        if force_new and force_new["slug"] not in day_used:
+            picked.append({
+                "exercise": force_new,
+                "category": force_new.get("category") or "compound",
+                "slot_group": force_new.get("muscle_group"),
+                "is_new": True,
+            })
+            used_counts[force_new["slug"]] = week_uses(force_new["slug"]) + 1
+        if not picked:
+            continue
+        template_days.append({"day_index": 0, "focus": focus, "title": title,
+                              "exercises": picked})
+    return template_days, new_choices
+
+
+def _auto_week_weight(ex: dict, spec: dict, group_base: Optional[float],
+                      goal: str, calibration: Optional[float] = None) -> Optional[float]:
+    if ex.get("is_bodyweight"):
+        return None
+    # Калибровка — приоритет: рабочий вес найден пошагово, на него опираемся.
+    if calibration and calibration > 0:
+        mult = spec.get("mult") or 1.0
+        if ex.get("category") == "isolation":
+            mult = min(1.12, mult + 0.01)
+        return _auto_round_weight(calibration * mult)
+    hist = ex.get("history") or {}
+    last = hist.get("last_weight")
+    if last and last > 0:
+        mult = spec.get("mult") or 1.0
+        if ex.get("category") == "isolation":
+            mult = min(1.12, mult + 0.01)
+        return _auto_round_weight(last * mult)
+    if group_base and goal != "general":
+        # Новое упражнение: стартуем ниже средней рабочей нагрузки группы.
+        return _auto_round_weight(group_base * (spec.get("pct") or 0.7) / 0.75 * 0.85)
+    if group_base:
+        return _auto_round_weight(group_base * 0.75)
+    return None
+
+
+def _auto_mean_group_weight(history: dict, cat_idx: dict, group: str) -> Optional[float]:
+    vals = []
+    for item in history.values():
+        if (item.get("count") or 0) < 1 or not item.get("last_weight"):
+            continue
+        g = _auto_group_of_history(item, cat_idx)
+        if g == group or (g and group in _AUTO_GROUP_MUSCLES.get(
+                next((l for l, ms in _AUTO_GROUP_MUSCLES.items() if g in ms), ""), [])):
+            vals.append(float(item["last_weight"]))
+    return round(sum(vals) / len(vals), 1) if vals else None
+
+
+async def _build_auto_plan(athlete_id: int, req: AutoPlanReq, coach_id: Optional[int] = None) -> dict:
+    hist = await _auto_history(athlete_id)
+    cat_idx = await _auto_catalog_index(athlete_id)
+    profile = cat_idx.get("profile") or {}
+    # Калибровочные точки атлета: slug -> working_weight (только завершённые).
+    calibration_map = {}
+    cal_docs = await db.calibration_points.find(
+        {"athlete_telegram_id": athlete_id, "status": "completed", "working_weight": {"$gt": 0}},
+        {"_id": 0, "exercise_slug": 1, "working_weight": 1, "calibrated_at": 1},
+    ).to_list(200)
+    for cd in cal_docs:
+        slug = cd.get("exercise_slug")
+        if slug and cd.get("working_weight"):
+            calibration_map[slug] = float(cd["working_weight"])
+    goal = req.goal if req.goal in _AUTO_GOAL_LABELS else "hypertrophy"
+    experience = req.experience if req.experience in ("beginner", "intermediate", "advanced") \
+        else (profile.get("experience") or "intermediate")
+    weeks = max(2, min(16, int(req.weeks or 6)))
+    days_per_week = max(2, min(6, int(req.days_per_week or 3)))
+    periodization = req.periodization if req.periodization in _AUTO_PERIOD_LABELS else "linear"
+    deload_every = max(0, min(12, int(req.deload_every or 0)))
+    new_per_week = max(0, min(4, int(req.new_exercises_per_week or 0))) if req.include_new_exercises else 0
+
+    # 1. Отстающие группы: фактические подходы за 14 дней против недельной цели.
+    targets = dict(_AUTO_DEFAULT_TARGET_SETS)
+    lagging, balance = [], []
+    for ltr, target in targets.items():
+        weekly = round((hist["volume14"].get(ltr, 0) or 0) / 2, 1)
+        ratio = weekly / target if target else 0
+        balance.append({"group": ltr, "label": _AUTO_GROUP_LABELS[ltr], "weekly_sets": weekly,
+                        "target_sets": target, "ratio": round(ratio, 2)})
+        if ratio < 0.8:
+            lagging.append(ltr)
+    lagging.sort(key=lambda l: next((b["ratio"] for b in balance if b["group"] == l), 1))
+    if not lagging:
+        lagging = [b["group"] for b in sorted(balance, key=lambda b: b["ratio"])[:2]]
+
+    # 2. Шаблон недели (освоенные + новые упражнения).
+    template_days, new_choices = _auto_select_template_days(
+        days_per_week, new_per_week, hist["exercises"], cat_idx, lagging, goal)
+    if not template_days:
+        raise HTTPException(
+            status_code=400,
+            detail="Пока недостаточно истории для плана. Разрешите новые упражнения "
+                   "или запишите хотя бы одну тренировку в дневник.",
+        )
+
+    # 3. Тренировочные дни: из текущего плана, иначе дефолтная раскладка.
+    training_days = []
+    if req.use_plan_training_days:
+        plan = await db.plans.find_one(
+            {"athlete_telegram_id": athlete_id, "status": {"$in": ["active", "draft"]}},
+            {"_id": 0, "training_days": 1}, sort=[("updated_at", -1)])
+        training_days = list((plan or {}).get("training_days") or [])
+    training_days = sorted({int(d) for d in training_days if 1 <= int(d) <= 7})
+    if len(training_days) < len(template_days):
+        training_days = _auto_default_days(len(template_days))
+    training_days = training_days[:len(template_days)]
+    for i, day in enumerate(template_days):
+        day["day_index"] = training_days[i]
+
+    # 4. Прогрессия по неделям.
+    specs = _auto_progress_specs(weeks, periodization, deload_every, goal, experience)
+    plan_weeks = []
+    progression = []
+    # Веса по неделям для каждого упражнения шаблона: нужны и в плане,
+    # и в блоке «Прогрессия весов» карточки рекомендаций.
+    group_base_cache = {}
+
+    def _base_for(group):
+        if group not in group_base_cache:
+            group_base_cache[group] = _auto_mean_group_weight(hist["exercises"], cat_idx, group)
+        return group_base_cache[group]
+
+    weights_by_ex = {}
+    for day in template_days:
+        for picked in day["exercises"]:
+            ex = picked["exercise"]
+            key = ex.get("slug") or ex["name"].lower()
+            if key in weights_by_ex:
+                continue
+            base = _base_for(ex.get("muscle_group") or picked.get("slot_group"))
+            cal_w = calibration_map.get(ex.get("slug"))
+            series = []
+            for spec in specs:
+                w = _auto_week_weight(ex, spec, base, goal, cal_w)
+                series.append({"week": spec["week"], "weight": w,
+                               "label": spec["label"], "is_deload": spec["is_deload"]})
+            weights_by_ex[key] = series
+    for spec in specs:
+        out_days = []
+        for day in template_days:
+            out_exs = []
+            seen_names = set()
+            for order, picked in enumerate(day["exercises"]):
+                ex = picked["exercise"]
+                if ex["name"] in seen_names:
+                    continue
+                seen_names.add(ex["name"])
+                group_base = _base_for(ex.get("muscle_group") or picked.get("slot_group"))
+                cal_w = calibration_map.get(ex.get("slug"))
+                weight = _auto_week_weight(ex, spec, group_base, goal, cal_w)
+                is_iso = ex.get("category") == "isolation"
+                sets = spec["sets"] - (1 if is_iso else 0)
+                reps = spec["reps"] + (2 if is_iso else 0)
+                note = None
+                if picked.get("is_new"):
+                    note = "Новое упражнение — осваиваем технику, вес умеренный"
+                out_exs.append({
+                    "exercise_id": (cat_idx["by_slug"].get(ex.get("slug")) or {}).get("id"),
+                    "exercise_slug": ex.get("slug"),
+                    "exercise_name": ex["name"],
+                    "muscle_group": ex.get("muscle_group") or picked["slot_group"],
+                    "difficulty": None,
+                    "order": order,
+                    "target_sets": max(1, sets),
+                    "target_reps": str(max(1, reps)),
+                    "target_weight": weight,
+                    "weight_type": "bodyweight" if ex.get("is_bodyweight") else "kg",
+                    "rest_seconds": 180 if (not is_iso and spec["pct"] >= 0.8) else (120 if not is_iso else 60),
+                    "notes": note,
+                    "sets_scheme": [{"weight": weight, "sets": max(1, sets), "reps": max(1, reps)}],
+                    "lift_group": ex.get("history", {}).get("lift_group") if ex.get("history") else None,
+                    "is_accessory": False,
+                    "calibration_ref": cal_w if cal_w else None,
+                })
+            out_days.append({
+                "day_index": day["day_index"], "title": day["title"],
+                "is_rest": False, "exercises": out_exs,
+            })
+        plan_weeks.append({"week_index": spec["week"], "published": True,
+                           "days": out_days, "label": spec["label"]})
+
+    # 5. Прогрессия по ключевым упражнениям (для карточки в статистике).
+    for day in template_days:
+        for picked in day["exercises"]:
+            ex = picked["exercise"]
+            if picked.get("is_new"):
+                continue
+            key = ex.get("slug") or ex["name"].lower()
+            values = [v for v in (weights_by_ex.get(key) or []) if v["weight"] is not None]
+            # Итог прогрессии: старт -> пик рабочей (не разгрузочной) недели.
+            work_vals = [v for v in values if not v.get("is_deload")]
+            end_vals = work_vals or values
+            if len(end_vals) >= 2:
+                peak = max(end_vals, key=lambda v: v["weight"])
+                if peak["weight"] != end_vals[0]["weight"]:
+                    progression.append({
+                        "exercise": ex["name"], "from": end_vals[0]["weight"],
+                        "to": peak["weight"], "peak_week": peak["week"],
+                        "weeks": values,
+                    })
+    # Уникализируем прогрессию и показываем сначала самые крупные прибавки.
+    seen_prog = set()
+    progression = [p for p in progression
+                   if not (p["exercise"] in seen_prog or seen_prog.add(p["exercise"]))]
+    progression.sort(key=lambda p: (p["to"] or 0) - (p["from"] or 0), reverse=True)
+
+    # 6. Инсайты: освоено / новое / отстаёт / периодизация.
+    learned_list = sorted(
+        [v for v in hist["exercises"].values() if (v.get("count") or 0) >= 2],
+        key=lambda x: ((x.get("last_date") or ""), x.get("count") or 0), reverse=True,
+    )[:12]
+    new_map = {}
+    for ex in new_choices:
+        new_map[ex.get("slug") or ex["name"].lower()] = {
+            "name": ex["name"], "slug": ex.get("slug"),
+            "muscle_group": ex.get("muscle_group"),
+            "reason": ("Ещё не пробовал" if not ex.get("learning") else "Пробовал 1 раз — закрепляем"),
+        }
+    # В плане могли оказаться и другие новые упражнения (когда по группе
+    # вообще нет истории) — показываем их тоже, иначе список «нового» врёт.
+    for day in template_days:
+        for picked in day["exercises"]:
+            if not picked.get("is_new"):
+                continue
+            ex = picked["exercise"]
+            key = ex.get("slug") or ex["name"].lower()
+            if key in new_map:
+                continue
+            new_map[key] = {
+                "name": ex["name"], "slug": ex.get("slug"),
+                "muscle_group": ex.get("muscle_group"),
+                "reason": "Нет истории по этой группе — начинаем с базы",
+            }
+    new_list = list(new_map.values())
+    summary_text = (f"{weeks} нед. · {len(template_days)} трен./нед. · "
+                    f"{_AUTO_PERIOD_LABELS[periodization].lower()} периодизация · "
+                    f"{_AUTO_GOAL_LABELS[goal].lower()}")
+    return {
+        "athlete_telegram_id": athlete_id,
+        "coach_telegram_id": coach_id,
+        "name": (req.name or f"Автоплан · {_AUTO_GOAL_LABELS[goal]} · {weeks} нед.")[:80],
+        "goal": goal, "goal_label": _AUTO_GOAL_LABELS[goal],
+        "experience": experience,
+        "periodization": periodization,
+        "periodization_label": _AUTO_PERIOD_LABELS[periodization],
+        "weeks_count": weeks, "days_per_week": len(template_days),
+        "training_days": training_days,
+        "start_date": req.start_date,
+        "summary_text": summary_text,
+        "weeks": plan_weeks,
+        "learned_exercises": [{
+            "name": x["name"], "sessions": x.get("count") or 0,
+            "last_weight": x.get("last_weight"), "best_1rm": x.get("best_1rm"),
+            "muscle_group": x.get("muscle_group"), "last_date": x.get("last_date"),
+        } for x in learned_list],
+        "new_exercises": new_list,
+        "lagging_groups": [{"group": ltr, "label": _AUTO_GROUP_LABELS[ltr]}
+                           for ltr in lagging],
+        "volume_balance": balance,
+        "progression": progression,
+        "week_specs": [{k: v for k, v in s.items()} for s in specs],
+        "insights": [
+            f"Освоено упражнений: {len([v for v in hist['exercises'].values() if (v.get('count') or 0) >= 2])}.",
+            f"Новых упражнений в плане: {len(new_list)}.",
+            ("Отстающие группы: " + ", ".join(_AUTO_GROUP_LABELS[l] for l in lagging) + ".")
+            if lagging else "Объём по группам сбалансирован.",
+            ("Разгрузочные недели: " + ", ".join(str(s["week"]) for s in specs if s["is_deload"]) + ".")
+            if any(s["is_deload"] for s in specs) else "Без разгрузочных недель.",
+        ],
+        "notes": req.notes,
+    }
+
+
+async def _apply_auto_plan(athlete_id: int, plan_data: dict, req: AutoPlanReq,
+                           coach_id: int) -> dict:
+    """Сохраняет рассчитанный автоплан как план спортсмена (черновик/опубликован)."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    visibility = "published" if req.publish else "draft"
+    status = "active" if visibility == "published" else "draft"
+    if status == "active":
+        # Старый живой план НЕ удаляем и не «закрываем» без следа: переводим в
+        # архив с датой и ссылкой на заменивший его план. Раньше здесь стояло
+        # `status="completed"` — план исчезал из выдачи без предупреждения,
+        # и откатиться было некуда (а автоплан генерируется в один тап).
+        previous = await db.plans.find_one(
+            {"athlete_telegram_id": athlete_id, "status": "active"},
+            {"_id": 0, "id": 1, "name": 1},
+        )
+        await db.plans.update_many(
+            {"athlete_telegram_id": athlete_id, "status": {"$in": ["active", "draft"]}},
+            {"$set": {"status": "archived", "archived_at": now_iso,
+                      "archived_reason": "replaced_by_auto_plan",
+                      "updated_at": now_iso}},
+        )
+    plan = Plan(
+        athlete_telegram_id=athlete_id,
+        coach_telegram_id=coach_id,
+        source_template_id=None,
+        name=plan_data["name"],
+        status=status,
+        start_date=req.start_date or datetime.now(timezone.utc).date().isoformat(),
+        weeks=plan_data["weeks"],
+        one_rep_max={},
+        maxes={},
+        training_days=plan_data["training_days"],
+        visibility=visibility,
+        published_at=now_iso if visibility == "published" else None,
+        prepared_by_coach=True,
+    )
+    doc = plan.model_dump()
+    doc["created_at"] = doc["created_at"].isoformat()
+    doc["updated_at"] = doc["updated_at"].isoformat()
+    doc["auto_plan"] = {
+        "goal": plan_data["goal"], "periodization": plan_data["periodization"],
+        "summary": plan_data["summary_text"], "generated_at": now_iso,
+    }
+    await db.plans.insert_one(doc)
+    doc.pop("_id", None)  # ObjectId не сериализуется FastAPI
+    logger.info(f"Auto-plan created: {plan.id} athlete={athlete_id} coach={coach_id} "
+                f"(visibility={visibility})")
+    await _rt_plan(plan.id, "plan.published", {"visibility": visibility})
+    await _notify_user(athlete_id, "plan.published",
+                       {"plan_id": plan.id, "visibility": visibility})
+    # Сообщаем, какой план был замещён: тренер/клиент должны видеть последствие
+    # автоплана, а не обнаруживать пропажу плана постфактум.
+    if status == "active" and previous:
+        doc["replaced_plan"] = {"id": previous.get("id"), "name": previous.get("name")}
+        logger.info(f"Auto-plan {plan.id} archived previous plan "
+                    f"{previous.get('id')} of athlete={athlete_id}")
+    return doc
+
+
+@api_router.post("/coach/{coach_id}/clients/{athlete_id}/auto-plan/preview")
+async def coach_auto_plan_preview(coach_id: int, athlete_id: int, req: AutoPlanReq,
+                                  current: dict = Depends(get_current_user)):
+    """Предпросмотр автоматически подобранного плана по истории подопечного."""
+    if current["telegram_id"] != coach_id:
+        raise HTTPException(status_code=403, detail="Нет доступа")
+    _assert_coach_mode(current)
+    await _assert_coach_of(coach_id, athlete_id)
+    return await _build_auto_plan(athlete_id, req, coach_id)
+
+
+@api_router.post("/coach/{coach_id}/clients/{athlete_id}/auto-plan/apply")
+async def coach_auto_plan_apply(coach_id: int, athlete_id: int, req: AutoPlanReq,
+                                current: dict = Depends(get_current_user)):
+    """Сразу подбирает и назначает план (по умолчанию — черновиком тренера)."""
+    if current["telegram_id"] != coach_id:
+        raise HTTPException(status_code=403, detail="Нет доступа")
+    _assert_coach_mode(current)
+    await _assert_coach_of(coach_id, athlete_id)
+    data = await _build_auto_plan(athlete_id, req, coach_id)
+    doc = await _apply_auto_plan(athlete_id, data, req, coach_id)
+    return {"plan": doc, "preview": data}
+
+
+@api_router.post("/diary/auto-plan/preview")
+async def athlete_auto_plan_preview(req: AutoPlanReq, current: dict = Depends(get_current_user)):
+    """То же самое для самостоятельного спортсмена (по его истории)."""
+    return await _build_auto_plan(current["telegram_id"], req, None)
+
+
+@api_router.post("/diary/auto-plan/apply")
+async def athlete_auto_plan_apply(req: AutoPlanReq, current: dict = Depends(get_current_user)):
+    tgid = current["telegram_id"]
+    data = await _build_auto_plan(tgid, req, None)
+    # Самостоятельный план публикуем сразу.
+    req2 = req.model_copy(update={"publish": True})
+    doc = await _apply_auto_plan(tgid, data, req2, tgid)
+    return {"plan": doc, "preview": data}
+
+
+# ============================================================================
+# Калибровка — пошаговый подбор рабочих весов с AI-ассистентом
+# ============================================================================
+
+_CALIBRATION_MAX_ATTEMPTS = 10
+_CALIBRATION_MAX_WEIGHT = 2000.0
+_CALIBRATION_SYSTEM = '''
+Ты — ассистент опытного силового тренера КАЛИБРАТОР.
+Твоя задача — ПОШАГОВО подобрать рабочий вес для подопечного на конкретном упражнении.
+Отвечай ТОЛЬКО валидным JSON по схеме:
+{"assessment":"оценка текущей попытки 1-2 предложения (по-русски, на 'ты', дружелюбно)",
+"status":"too_light|too_heavy|found|unknown",
+"adjustment_kg":null или число (на сколько кг изменить вес, положительное или отрицательное),
+"suggestion":"совет тренера на русском — что делать дальше",
+"working_weight":null или число (если вес найден),
+"working_rpe":null или число (если вес найден RPE 7-8),
+"explanation":"почему такой вердикт: сравни с предыдущей попыткой, учти feeling и RPE"}
+
+ПРАВИЛА оценки попытки:
+1. **status='too_light'** — если RPE <= 5 ИЛИ feeling='light' ИЛИ повторы >= верхней границы + 2
+2. **status='too_heavy'** — если RPE >= 9 ИЛИ feeling='failed'/'heavy' ИЛИ повторы < нижней границы
+3. **status='found'** — если RPE 6.5-8.5 И feeling='target' ИЛИ RPE 7-8 при любом feeling, И повторы ВНУТРИ целевого диапазона
+4. **status='unknown'** — если данных недостаточно (нет RPE, нет feeling)
+
+ПРАВИЛА adjustment_kg:
+- Если status='too_light': adjustment_kg = +5-10% от текущего веса (округлить до 2.5 кг)
+- Если status='too_heavy': adjustment_kg = -(5-10%) от текущего веса (округлить до 2.5 кг)
+- Если status='found': adjustment_kg = null (вес найден)
+- Для bodyweight-упражнений без веса: adjustment_kg = null, в suggestion пиши про увеличение повторов или добавление отягощения
+
+КОНТЕКСТ:
+- Целевой диапазон повторов: {target_min_reps}-{target_max_reps}
+- Целевой RPE: {target_rpe}
+- Текущий вес: {current_weight} кг
+- История попыток:
+{attempts_history}
+- Профиль спортсмена: цель={goal}, опыт={experience}, оборудование={equipment}
+- 1ПМ по группе: {one_rm_summary}
+- Ограничения/травмы: {injuries}
+
+ВАЖНО:
+- Если это ПЕРВАЯ попытка (история пуста) — оцени по профилю 1ПМ: ~70-75% от 1ПМ для гипертрофии (8-12 повторов), ~80-85% для силы (3-6 повторов)
+- Если от предыдущей попытки вес уже менялся — учти направление изменения
+- Никогда не предлагай вес ниже 0 кг и не выше 95% от 1ПМ
+- Для новичков (experience='beginner') при too_heavy снижай вес на 10-15%, а не на 5% — техника важнее веса
+- Если feeling='failed' (не смог сделать ни одного повтора) — снижай на 15-20%
+- Компактный, конкретный JSON.
+'''
+
+_CALIBRATION_RULES = '''
+Ты — система валидации калибровки. Проверь, корректны ли данные попытки.
+Отвечай ТОЛЬКО валидным JSON:
+{"valid":true|false,"issues":["список проблем, если есть"],"suggested_weight":null|число}
+Проблемы:
+- Вес вне разумного диапазона (0.5-500 кг для штанги, 0.5-200 для гантелей)
+- Повторы вне диапазона 1-100
+- RPE вне диапазона 1-10
+- feeling должно быть одним из: light, target, heavy, failed
+- Вес 0 кг при оборудовании barbell/dumbbell/machine — подозрительно
+- reps=1 при RPE<9 — вероятно, не до отказа
+- reps > 30 при weight > 0 — подозрительно много повторов с весом
+'''
+
+
+async def _calibration_start_weight(athlete_id: int, exercise_slug: str, profile: dict) -> float:
+    """Рекомендуемый начальный вес для калибровки: 70% от 1ПМ или последний факт."""
+    maxes = profile.get("maxes") or {}
+    lift_map = {"back-squat": "squat", "front-squat": "squat", "leg-press": "squat",
+                 "bench-press": "bench", "incline-bench-press": "bench", "dumbbell-press": "bench",
+                 "deadlift": "deadlift", "romanian-deadlift": "deadlift"}
+    orm_key = lift_map.get(exercise_slug)
+    if orm_key and maxes.get(orm_key):
+        return _round_2_5(float(maxes[orm_key]) * 0.70)
+    # Из истории: последняя тренировка с этим упражнением
+    last = await db.workout_sessions.find_one(
+        {"athlete_telegram_id": athlete_id, "exercises.exercise_slug": exercise_slug,
+         "status": "finished"},
+        {"_id": 0, "exercises.$": 1}, sort=[("finished_at", -1)]
+    )
+    if last:
+        ex = (last.get("exercises") or [None])[0]
+        if ex:
+            top = _top_set(ex.get("sets_scheme") or ex.get("set_logs"))
+            if top and top.get("weight"):
+                return float(top["weight"])
+    # Fallback: среднее по группе упражнений из каталога
+    cat = await _diary_catalog(athlete_id)
+    cex = _resolve_catalog_ex(None, exercise_slug, cat)
+    if cex:
+        groups = cex.get("muscle_groups") or []
+        if groups:
+            group_mean = await db.workout_sessions.aggregate([
+                {"$match": {"athlete_telegram_id": athlete_id, "status": "finished"}},
+                {"$unwind": "$exercises"},
+                {"$match": {"exercises.muscle_group": groups[0]}},
+                {"$sort": {"finished_at": -1}},
+                {"$limit": 10},
+                {"$group": {"_id": None,
+                            "avg_weight": {"$avg": {"$max": "$exercises.sets_scheme.weight"}}}},
+            ]).to_list(1)
+            if group_mean and group_mean[0].get("avg_weight"):
+                return _round_2_5(float(group_mean[0]["avg_weight"]))
+    # Самый тупой fallback
+    return 20.0
+
+
+async def _calibrate_attempt_ai(point: dict, weight: float, reps: int,
+                                 rpe: Optional[float], feeling: Optional[str],
+                                 athlete_id: int) -> dict:
+    """AI-оценка попытки калибровки. Возвращает {assessment, status, adjustment_kg, ...}."""
+    profile = await _diary_profile_get(athlete_id)
+    maxes = profile.get("maxes") or {}
+    one_rm_parts = [f"{k}: {v} кг" for k, v in maxes.items() if v]
+    one_rm_summary = "; ".join(one_rm_parts) if one_rm_parts else "нет данных"
+    injuries = ", ".join(profile.get("injuries") or []) or "нет"
+    goal = profile.get("goal") or "general"
+    experience = profile.get("experience") or "intermediate"
+    equipment = profile.get("equipment") or "gym"
+
+    attempts_history = ""
+    for i, a in enumerate(point.get("attempts") or [], 1):
+        feeling_str = a.get("feeling") or "—"
+        rpe_str = str(a.get("rpe")) if a.get("rpe") is not None else "—"
+        attempts_history += f"  {i}. вес={a['weight']}кг, reps={a['reps']}, RPE={rpe_str}, feeling={feeling_str}\n"
+
+    target_min_reps = point.get("target_min_reps", 6)
+    target_max_reps = point.get("target_max_reps", 8)
+    target_rpe = point.get("target_rpe", 7.5)
+
+    system_msg = _CALIBRATION_SYSTEM.format(
+        target_min_reps=target_min_reps,
+        target_max_reps=target_max_reps,
+        target_rpe=target_rpe,
+        current_weight=weight,
+        attempts_history=attempts_history or "  (первая попытка)",
+        goal=goal,
+        experience=experience,
+        equipment=equipment,
+        one_rm_summary=one_rm_summary,
+        injuries=injuries,
+    )
+
+    user_msg = (
+        f"Попытка калибровки: вес={weight}кг, reps={reps}"
+        + (f", RPE={rpe}" if rpe is not None else "")
+        + (f", feeling={feeling}" if feeling else "")
+    )
+
+    content = await _ai_chat([
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": user_msg},
+    ], temperature=0.3)
+
+    data = _extract_json(content)
+    if not isinstance(data, dict):
+        data = {"assessment": "Не удалось оценить", "status": "unknown",
+                "adjustment_kg": None, "suggestion": "Повторите попытку"}
+    # Валидация и безопасные границы
+    adj = data.get("adjustment_kg")
+    if adj is not None:
+        try:
+            adj = float(adj)
+            if abs(adj) > weight * 0.5:
+                adj = _round_2_5(weight * (0.5 if adj > 0 else -0.5))
+            else:
+                adj = _round_2_5(adj)
+        except (TypeError, ValueError):
+            adj = None
+        if adj is not None:
+            new_w = weight + adj
+            if new_w < 0.5:
+                adj = _round_2_5(0.5 - weight)
+            elif new_w > _CALIBRATION_MAX_WEIGHT:
+                adj = _round_2_5(_CALIBRATION_MAX_WEIGHT - weight)
+    data["adjustment_kg"] = adj
+    return data
+
+
+@api_router.post("/calibration/start")
+async def calibration_start(payload: CalibrationStartReq,
+                            current: dict = Depends(get_current_user)):
+    """Начать процедуру калибровки упражнения.
+
+    Может вызывать сам атлет или его тренер (для атлета).
+    Точка всегда привязана к атлету (athlete_telegram_id).
+    """
+    actor = current["telegram_id"]
+    # Определяем, чья это калибровка
+    if payload.athlete_telegram_id is not None and payload.athlete_telegram_id != actor:
+        # Тренер калибрует за клиента
+        _assert_coach_mode(current)
+        athlete_id = payload.athlete_telegram_id
+        await _get_user_or_404(athlete_id)
+        await _assert_coach_of(actor, athlete_id)
+    else:
+        athlete_id = actor
+
+    cat = await _diary_catalog(athlete_id)
+    cex = _resolve_catalog_ex(None, payload.exercise_slug, cat)
+    if not cex:
+        raise HTTPException(status_code=404, detail="Упражнение не найдено в каталоге")
+    profile = await _diary_profile_get(athlete_id)
+    start_w = payload.start_weight
+    if not start_w or start_w <= 0:
+        start_w = await _calibration_start_weight(athlete_id, payload.exercise_slug, profile)
+    start_w = max(0.5, min(_CALIBRATION_MAX_WEIGHT, start_w))
+    point = CalibrationPoint(
+        athlete_telegram_id=athlete_id,
+        exercise_slug=payload.exercise_slug,
+        exercise_name=cex.get("name") or payload.exercise_slug,
+        target_min_reps=payload.target_min_reps,
+        target_max_reps=payload.target_max_reps,
+        target_rpe=payload.target_rpe,
+        status="in_progress",
+        coach_telegram_id=actor if actor != athlete_id else None,
+    )
+    doc = point.model_dump()
+    doc["created_at"] = doc["created_at"].isoformat()
+    doc["updated_at"] = doc["updated_at"].isoformat()
+    await db.calibration_points.insert_one(doc)
+    return {
+        "id": doc["id"],
+        "exercise_slug": payload.exercise_slug,
+        "exercise_name": cex["name"],
+        "suggested_weight": start_w,
+        "target_min_reps": payload.target_min_reps,
+        "target_max_reps": payload.target_max_reps,
+        "target_rpe": payload.target_rpe,
+    }
+
+
+@api_router.patch("/calibration/{point_id}/attempt")
+async def calibration_attempt(point_id: str, payload: CalibrationAttemptReq,
+                              current: dict = Depends(get_current_user)):
+    """Записать попытку и получить AI-рекомендацию.
+
+    Может вызывать сам атлет или его тренер (если point.coach_telegram_id == actor
+    или actor является активным тренером athlete).
+    """
+    actor = current["telegram_id"]
+    point = await db.calibration_points.find_one(
+        {"id": point_id}, {"_id": 0})
+    if not point:
+        raise HTTPException(status_code=404, detail="Калибровка не найдена")
+    # Права: владелец точки или её тренер
+    athlete_id = point["athlete_telegram_id"]
+    if actor != athlete_id:
+        _assert_coach_mode(current)
+        await _get_user_or_404(athlete_id)
+        await _assert_coach_of(actor, athlete_id)
+    if point["status"] != "in_progress":
+        raise HTTPException(status_code=409, detail="Калибровка уже завершена")
+    if point.get("attempt_count", 0) >= _CALIBRATION_MAX_ATTEMPTS:
+        raise HTTPException(status_code=409, detail="Превышен лимит попыток")
+    w = max(0.5, min(_CALIBRATION_MAX_WEIGHT, float(payload.weight)))
+    r = max(1, min(100, int(payload.reps)))
+    rpe = round(float(payload.rpe), 1) if payload.rpe is not None else None
+    if rpe is not None and (rpe < 1 or rpe > 10):
+        raise HTTPException(status_code=400, detail="RPE должен быть от 1 до 10")
+    feeling = payload.feeling
+    if feeling and feeling not in ("light", "target", "heavy", "failed"):
+        feeling = None
+    # AI-оценка
+    ai_result = await _calibrate_attempt_ai(point, w, r, rpe, feeling, athlete_id)
+    attempt = CalibrationAttempt(
+        weight=w, reps=r, rpe=rpe, feeling=feeling,
+        assessment=ai_result.get("assessment"),
+        suggested_next_weight=(w + ai_result["adjustment_kg"]) if ai_result.get("adjustment_kg") else None,
+    )
+    attempt_doc = attempt.model_dump()
+    attempt_doc["timestamp"] = attempt_doc["timestamp"].isoformat()
+    await db.calibration_points.update_one(
+        {"id": point_id},
+        {"$push": {"attempts": attempt_doc},
+         "$inc": {"attempt_count": 1},
+         "$set": {"updated_at": datetime.now(timezone.utc).isoformat()}}
+    )
+    # Если вес найден — завершаем калибровку
+    if ai_result.get("status") == "found":
+        ww = ai_result.get("working_weight") or w
+        wr = ai_result.get("working_reps") or r
+        wrpe = ai_result.get("working_rpe") or rpe
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await db.calibration_points.update_one(
+            {"id": point_id},
+            {"$set": {
+                "status": "completed",
+                "working_weight": ww,
+                "working_reps": wr,
+                "working_rpe": wrpe,
+                "calibrated_at": now_iso,
+                "updated_at": now_iso,
+            }}
+        )
+        ai_result["working_weight"] = ww
+        ai_result["working_reps"] = wr
+        ai_result["working_rpe"] = wrpe
+        ai_result["calibration_complete"] = True
+    return ai_result
+
+
+@api_router.get("/calibration/{point_id}")
+async def calibration_get(point_id: str, current: dict = Depends(get_current_user)):
+    """Получить детали калибровки."""
+    actor = current["telegram_id"]
+    point = await db.calibration_points.find_one({"id": point_id}, {"_id": 0})
+    if not point:
+        raise HTTPException(status_code=404, detail="Калибровка не найдена")
+    athlete_id = point["athlete_telegram_id"]
+    if actor != athlete_id:
+        _assert_coach_mode(current)
+        await _get_user_or_404(athlete_id)
+        await _assert_coach_of(actor, athlete_id)
+    return point
+
+
+@api_router.get("/calibration/exercise/{exercise_slug}")
+async def calibration_get_by_exercise(exercise_slug: str,
+                                       athlete_id: Optional[int] = None,
+                                       current: dict = Depends(get_current_user)):
+    """Получить последнюю завершённую калибровку упражнения (для атлета или его тренера).
+
+    query param athlete_id — если калибровку запрашивает тренер за клиента.
+    """
+    actor = current["telegram_id"]
+    target = athlete_id or actor
+    return await _calibration_get_for(actor, exercise_slug, target)
+
+
+async def _calibration_get_for(actor: int, exercise_slug: str, athlete_id: int) -> Optional[dict]:
+    """Общая логика: вернуть последнюю завершённую калибровку (или None)."""
+    if athlete_id != actor:
+        await _get_user_or_404(athlete_id)
+        await _assert_coach_of(actor, athlete_id)
+    point = await db.calibration_points.find_one(
+        {"athlete_telegram_id": athlete_id, "exercise_slug": exercise_slug,
+         "status": "completed"},
+        {"_id": 0}, sort=[("calibrated_at", -1)]
+    )
+    return point
+
+
+@api_router.get("/coach/{coach_id}/clients/{athlete_id}/calibration/points")
+async def coach_calibration_points(coach_id: int, athlete_id: int,
+                                    current: dict = Depends(get_current_user)):
+    """Все калибровочные точки подопечного."""
+    if current["telegram_id"] != coach_id:
+        raise HTTPException(status_code=403, detail="Нет доступа")
+    _assert_coach_mode(current)
+    await _get_user_or_404(athlete_id)
+    await _assert_coach_of(coach_id, athlete_id)
+    docs = await db.calibration_points.find(
+        {"athlete_telegram_id": athlete_id}, {"_id": 0}
+    ).sort([("updated_at", -1)]).to_list(200)
+    return {"points": docs}
+
+
+@api_router.delete("/calibration/{point_id}")
+async def calibration_delete(point_id: str, current: dict = Depends(get_current_user)):
+    """Архивировать калибровку (не удаляем, а помечаем archived)."""
+    actor = current["telegram_id"]
+    point = await db.calibration_points.find_one({"id": point_id}, {"_id": 0})
+    if not point:
+        raise HTTPException(status_code=404, detail="Калибровка не найдена")
+    athlete_id = point["athlete_telegram_id"]
+    if actor != athlete_id:
+        _assert_coach_mode(current)
+        await _get_user_or_404(athlete_id)
+        await _assert_coach_of(actor, athlete_id)
+    res = await db.calibration_points.update_one(
+        {"id": point_id},
+        {"$set": {"status": "archived", "updated_at": datetime.now(timezone.utc).isoformat()}}
+    )
+    return {"ok": True}
+
+
+# ============================================================================
+# ИИ-ОРАКУЛ — вопросы к собственным данным тренировок
+#
+# Принцип: модель видит только детерминированный срез фактов (улики), собранный
+# из БД приложения, и обязана цитировать их. Любая кнопка в ответе — из
+# белого списка и с параметрами, проверенными против реальных объектов.
+# Applying кнопок идёт через уже существующие ACL-проверенные ручки ниже.
+# ============================================================================
+
+class OracleAskReq(BaseModel):
+    question: str
+    athlete_id: Optional[int] = None      # тренер может спросить про клиента
+    session_id: Optional[str] = None      # контекст конкретной тренировки
+    plan_id: Optional[str] = None         # контекст конкретного плана
+    # Быстрый режим: ответ считает только детерминированное ядро, без вызова ИИ.
+    # Нужен кабинету тренера, чтобы панели открывались мгновенно.
+    fast: bool = False
+
+
+class OracleApplyReq(BaseModel):
+    action: dict                          # {"kind", "title", "why", "params"}
+    answer_id: Optional[str] = None       # id сохранённого ответа (audit trail)
+
+
+class OracleSuggestReq(BaseModel):
+    athlete_id: Optional[int] = None
+    letter: Optional[str] = None          # целевая группа мышц: Н/Г/С/П/Р/К
+    # Границы в схеме, а не только в коде: иначе клиент может прислать
+    # max_exercises=10000 и получить 422 уже из глубины логики.
+    max_exercises: int = Field(default=5, ge=1, le=10)
+
+
+class OracleChatReq(BaseModel):
+    """Ход многоходового чата.
+
+    ``messages`` присылается целиком (последняя реплика — вопрос), поэтому
+    сервер не обязан хранить сессию в памяти: чат работает и после рестарта,
+    и с нескольких устройств.
+    """
+    # Лимиты в модели: до нормализации сюда прилетает тело как есть, и клиент
+    # мог прислать 60 реплик по мегабайту — pydantic отсекает это до работы.
+    messages: list[dict] = Field(default_factory=list, max_length=60)
+    thread_id: Optional[str] = Field(default=None, max_length=64)
+    agent: str = Field(default="oracle", max_length=32)
+    athlete_id: Optional[int] = None
+    session_id: Optional[str] = Field(default=None, max_length=64)
+    plan_id: Optional[str] = Field(default=None, max_length=64)
+    fast: bool = False
+
+    @field_validator("messages")
+    @classmethod
+    def _cap_message_sizes(cls, value):
+        """Каждая реплика ограничена по длине и обязана иметь роль/контент.
+
+        Ограничение здесь, а не только в ``fastapi``/nginx: тело разбирается
+        pydantic'ом до контроллера, поэтому «60 × 1 МБ» не должно даже дойти
+        до нормализации истории.
+        """
+        if not isinstance(value, list):
+            return []
+        out = []
+        for m in value[-60:]:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "")[:16]
+            if role not in ("user", "assistant"):
+                continue
+            content = m.get("content")
+            content = "" if content is None else str(content)[:4000]
+            out.append({"role": role, "content": content})
+        return out
+
+
+# Audit trail ответов (дескрипторы кнопок «Применить»).
+#
+# Раньше это был ТОЛЬКО in-memory OrderedDict на 200 записей: после рестарта
+# процесса или 200 ответов любого пользователя ВСЕ выданные answer_id
+# становились невалидными — кнопки в открытом чате ломались с «Ответ устарел».
+# Теперь источник истины — Mongo (с TTL), а словарь работает как горячий кэш.
+_oracle_answers: "OrderedDict[str, dict]" = OrderedDict()
+_ORACLE_ANSWERS_MAX = 200
+_ORACLE_ANSWERS_TTL_DAYS = 7
+
+# Сколько ждём модель в чате Оракула. Дольше — отдаём
+# детерминированное ядро: тренер стоит в зале и не будет ждать.
+_ORACLE_AI_TIMEOUT = 40.0
+
+# Бюджет одного хода агента: планировщик + финальный ответ.
+_ORACLE_AGENT_BUDGET = 62.0
+_ORACLE_PLANNER_TIMEOUT = 16.0
+
+
+def _oracle_cache_put(answer_id: str, payload: dict) -> None:
+    _oracle_answers[answer_id] = payload
+    _oracle_answers.move_to_end(answer_id)
+    while len(_oracle_answers) > _ORACLE_ANSWERS_MAX:
+        _oracle_answers.popitem(last=False)
+
+
+async def _oracle_remember(answer_id: str, payload: dict) -> None:
+    """Сохраняет контекст ответа для последующего /oracle/apply.
+
+    Кэш — быстрый путь, Mongo — гарантия: кнопка работает и после рестарта,
+    и на другом воркере, и после 200 ответов других пользователей.
+    """
+    now = datetime.now(timezone.utc)
+    doc = dict(payload)
+    doc["_id"] = answer_id
+    doc["created_at"] = now.isoformat()
+    doc["expires_at"] = now + timedelta(days=_ORACLE_ANSWERS_TTL_DAYS)
+    _oracle_cache_put(answer_id, doc)
+    try:
+        await db.oracle_answers.insert_one(doc)
+    except Exception as e:  # дедупликация по _id при гонке — не ошибка для UI
+        logger.warning(f"oracle_remember: {e}")
+
+
+async def _oracle_recall(answer_id: Optional[str]) -> Optional[dict]:
+    if not answer_id:
+        return None
+    cached = _oracle_answers.get(answer_id)
+    if cached:
+        return cached
+    try:
+        doc = await db.oracle_answers.find_one({"_id": answer_id})
+    except Exception as e:
+        logger.warning(f"oracle_recall: {e}")
+        return None
+    if doc:
+        _oracle_cache_put(answer_id, doc)
+    return doc
+
+
+# Часовой пояс приложения. Все «сегодня» в Оракуле и дневнике считаются в нём:
+# раньше использовался UTC, и между 00:00 и 03:00 МСК Оракул жил вчерашним
+# днём (days_since_last врал на единицу, окно «за 7 дней» съезжало, а кнопка
+# «записать в дневник» оформляла тренировку на предыдущую дату).
+APP_TZ = ZoneInfo(os.getenv("APP_TZ", "Europe/Moscow"))
+
+
+def _app_today() -> date:
+    """Сегодняшняя дата в часовом поясе приложения (по умолчанию Europe/Moscow)."""
+    return datetime.now(APP_TZ).date()
+
+
+# Простейший ограничитель темпа на пользователя (внутри процесса): Оракул
+# ходит в платный ИИ, поэтому десятки вопросов в минуту — уже аномалия.
+_ORACLE_RATE: dict = {}
+_ORACLE_RATE_LIMIT = 40          # обычных запросов
+_ORACLE_RATE_WINDOW = 60         # секунд
+# fast=true — дешёвый ответ без ИИ, но он всё равно поднимает полный контекст
+# (400 тренировок, каталог упражнений), поэтому лимит есть и у него: просто
+# выше. Раньше fast вообще не считался, и им можно было молотить без предела.
+_ORACLE_RATE_FAST_LIMIT = 120
+
+
+def _oracle_rate_check(tgid: int, fast: bool = False) -> None:
+    """Ограничитель темпа: считаем ДО тяжёлого резолва, иначе лимит бессмысленен.
+
+    Ключ включает «быстрый» режим, чтобы панели на дашборде (много дешёвых
+    запросов) не съедали квоту диалога и наоборот.
+    """
+    now = time.monotonic()
+    key = (tgid, bool(fast))
+    window = _ORACLE_RATE.setdefault(key, [])
+    while window and now - window[0] > _ORACLE_RATE_WINDOW:
+        window.pop(0)
+    limit = _ORACLE_RATE_FAST_LIMIT if fast else _ORACLE_RATE_LIMIT
+    if len(window) >= limit:
+        raise HTTPException(
+            status_code=429,
+            detail="Слишком много запросов к Оракулу подряд. Подождите минуту.",
+        )
+    window.append(now)
+
+
+async def _oracle_resolve(ctx: OracleAskReq, current: dict):
+    """Определяет атлета, проверяет доступ и собирает полный контекст."""
+    me = current["telegram_id"]
+    target = ctx.athlete_id or me
+    viewer_is_coach = target != me
+    if viewer_is_coach:
+        await _assert_coach_of(me, target)
+    # Явная проверка на чтение силовой статистики (единая ACL-семантика приложения):
+    # для подопечного тренера это право можно отозвать в админке.
+    await _assert_can_read_stats(current, target, "view_strength")
+
+    athlete_doc = await db.users.find_one({"telegram_id": target}, {"_id": 0}) or {}
+    athlete = {
+        "telegram_id": target,
+        "name": athlete_doc.get("first_name") or athlete_doc.get("username") or f"Клиент {target}",
+    }
+    profile = await _diary_profile_get(target)
+    today = _app_today()
+
+    # История завершённых тренировок (включая дневник) — только атлета.
+    sessions = await db.workout_sessions.find(
+        {"athlete_telegram_id": target, "status": "finished"}, {"_id": 0}
+    ).sort([("finished_at", -1), ("date", -1)]).to_list(400)
+    # В истории бывают точные копии одной тренировки (двойной импорт плана).
+    # Без дедупликации удваиваются подходы, тоннаж и «прогресс».
+    sessions = oracle.dedupe_sessions(sessions)
+
+    # Активная «живая» сессия. Приоритет — явно указанная, но живой считается
+    # только незавершённая: иначе Оракул предложил бы писать подход в уже
+    # закрытую тренировку (и получил бы 409 при применении).
+    live = None
+    if ctx.session_id:
+        candidate = await db.workout_sessions.find_one({"id": ctx.session_id}, {"_id": 0})
+        if candidate and candidate.get("athlete_telegram_id") != target:
+            raise HTTPException(status_code=403, detail="Тренировка другого спортсмена")
+        if not candidate:
+            # Явно указанного id нет: раньше молча подставлялась ДРУГАЯ живая
+            # тренировка, и ответ был про чужую запись. Явный запрос — явная
+            # ошибка, а не тихая подмена.
+            raise HTTPException(status_code=404, detail="Тренировка не найдена")
+        if candidate.get("status") == "in_progress":
+            live = candidate
+    if not live:
+        live = await db.workout_sessions.find_one(
+            {"athlete_telegram_id": target, "status": "in_progress"}, {"_id": 0},
+            sort=[("paused", 1), ("started_at", -1), ("created_at", -1)],
+        )
+
+    # План: указанный или лучший активный (самый свежий по обновлению).
+    plan = None
+    if ctx.plan_id:
+        plan = await db.plans.find_one({"id": ctx.plan_id}, {"_id": 0})
+        if plan and plan.get("athlete_telegram_id") != target:
+            raise HTTPException(status_code=403, detail="План другого спортсмена")
+        if not plan:
+            raise HTTPException(status_code=404, detail="План не найден")
+    if not plan:
+        # Активный план важнее черновика, но черновик — это НЕ активный план:
+        # ответ «по плану» не должен ссылаться на неутверждённый план как на
+        # действующий (это касается live/параметров, но не текста «по плану»).
+        plan = await db.plans.find_one(
+            {"athlete_telegram_id": target, "status": "active"}, {"_id": 0},
+            sort=[("updated_at", -1), ("created_at", -1)],
+        )
+        if plan:
+            plan = dict(plan, is_draft=False)
+        else:
+            draft = await db.plans.find_one(
+                {"athlete_telegram_id": target, "status": "draft"}, {"_id": 0},
+                sort=[("updated_at", -1)],
+            )
+            plan = dict(draft, is_draft=True) if draft else None
+
+    catalog = await db.exercises.find(
+        {"$or": [{"is_builtin": True}, {"owner_telegram_id": target}]},
+        {"_id": 0, "name": 1, "slug": 1, "muscle_group": 1},
+    ).to_list(1000)
+
+    # Право на правку плана: владелец или активный тренер плюс действующая
+    # способность manage_plan. Раньше проверялась только связь тренер-клиент, и
+    # Оракул показывал кнопки правки там, где /oracle/context и API плана
+    # отвечали 403 (у тренера отключён режим ведения планов).
+    manage_plan = bool((_get_capabilities(current).get("permissions") or {}).get("manage_plan"))
+    allow_plan_edit = bool(plan) and manage_plan and (
+        me == target or await _is_coach_of(me, target))
+
+    # Статистика сессий для подписей в уликах (tonnage/подходы).
+    stats = {s.get("id"): _get_session_stats(s) for s in sessions[:30]}
+
+    # Все имена упражнений — для сопоставления вопроса и добавления упражнений.
+    names = set()
+    for s in sessions:
+        for ex in (s.get("exercises") or []):
+            if isinstance(ex, dict) and ex.get("exercise_name"):
+                names.add(ex["exercise_name"])
+    if live:
+        for ex in (live.get("exercises") or []):
+            if isinstance(ex, dict) and ex.get("exercise_name"):
+                names.add(ex["exercise_name"])
+
+    # Если вызывающий — тренер, подгружаем краткий список клиентов, чтобы Оракул
+    # понимал, о ком из них идёт речь (и мог попросить уточнить, кого имеет в виду).
+    clients = []
+    if _is_coach_mode_soft(current):
+        try:
+            links = await db.coach_links.find(
+                {"coach_telegram_id": me, "status": "active"}, {"_id": 0, "athlete_telegram_id": 1}
+            ).to_list(300)
+            cids = [l["athlete_telegram_id"] for l in links]
+            if cids:
+                cusers = await db.users.find({"telegram_id": {"$in": cids}}, {"_id": 0}).to_list(len(cids))
+                cactive = set()
+                async for a in db.workout_sessions.aggregate([
+                    {"$match": {"athlete_telegram_id": {"$in": cids}, "status": "in_progress"}},
+                    {"$group": {"_id": "$athlete_telegram_id"}},
+                ]):
+                    cactive.add(a["_id"])
+                for u in cusers:
+                    cid = u.get("telegram_id")
+                    clients.append({
+                        "name": u.get("first_name") or u.get("username") or f"Клиент {cid}",
+                        "telegram_id": cid,
+                        "is_training_now": cid in cactive,
+                    })
+        except Exception as e:
+            logger.warning(f"oracle_ask: client list failed: {e}")
+
+    built = {
+        "question": "",
+        "today": today.isoformat(),
+        "athlete": athlete,
+        "profile": profile,
+        "sessions": sessions,
+        "live_session": live,
+        "plan": plan,
+        "exercise_catalog": [x["name"] for x in catalog],
+        "exercise_slugs": {x["name"].lower(): x["slug"] for x in catalog if x.get("name") and x.get("slug")},
+        "exercise_names": sorted(names),
+        "session_stats": stats,
+        "viewer_is_coach": viewer_is_coach,
+        "allow_plan_edit": allow_plan_edit,
+        "athlete_resolution": ("coach_of_client" if viewer_is_coach else "self"),
+        "viewer_telegram_id": me,
+        "clients": clients,
+    }
+    return built, athlete, target, live, plan
+
+
+def _oracle_live_chip(live: Optional[dict], athlete_id: Optional[int] = None) -> Optional[dict]:
+    """Компактный чип живой тренировки для панели Оракула."""
+    if not live:
+        return None
+    exs = [ex for ex in (live.get("exercises") or []) if isinstance(ex, dict)]
+    done = sum(1 for ex in exs if ex.get("status") == "done")
+    return {
+        "id": live.get("id"),
+        "mode": live.get("mode") or "plan",
+        "title": live.get("title"),
+        "status": live.get("status"),
+        "paused": bool(live.get("paused")),
+        "athlete_id": athlete_id if athlete_id is not None else live.get("athlete_telegram_id"),
+        "exercises_done": done,
+        "exercises_total": len(exs),
+    }
+
+
+@api_router.get("/oracle/context")
+async def oracle_context(current: dict = Depends(get_current_user)):
+    """Контекст для панели Оракула: кто я, кто тренируется прямо сейчас,
+    какие есть клиенты (для тренера) и какой план активен.
+
+    Для тренера отдаём расширенную карточку клиента (живая тренировка +
+    активный план + отметка «сегодня уже тренировался»), чтобы кабинет
+    открывался без дополнительных запросов.
+    """
+    me = current["telegram_id"]
+    me_doc = await db.users.find_one({"telegram_id": me}, {"_id": 0}) or {}
+    caps = _get_capabilities(current)
+    out = {
+        "me": {"telegram_id": me,
+               "name": me_doc.get("first_name") or me_doc.get("username") or "Я"},
+        "is_coach": _is_coach_mode_soft(current),
+        "active_mode": caps.get("active_mode"),
+        "can_edit_plan": bool(caps.get("permissions", {}).get("manage_plan")),
+        "live": None,
+        "plan": None,
+        "clients": [],
+        "today": _app_today().isoformat(),
+    }
+    live = await db.workout_sessions.find_one(
+        {"athlete_telegram_id": me, "status": "in_progress"}, {"_id": 0},
+        sort=[("paused", 1), ("started_at", -1), ("created_at", -1)],
+    )
+    out["live"] = _oracle_live_chip(live, me)
+    # Роли-агенты и быстрые задачи отдаём сразу с контекстом: чату не нужен
+    # второй запрос на старте, а данные статичны.
+    out["agents"] = oracle_chat.list_agents()
+    plan = await db.plans.find_one(
+        {"athlete_telegram_id": me, "status": "active"}, {"_id": 0},
+        sort=[("updated_at", -1), ("created_at", -1)],
+    )
+    if plan:
+        out["plan"] = {"id": plan.get("id"), "name": plan.get("name"),
+                       "current_week": plan.get("current_week")}
+
+    if out["is_coach"]:
+        links = await db.coach_links.find(
+            {"coach_telegram_id": me, "status": "active"}, {"_id": 0, "athlete_telegram_id": 1}
+        ).to_list(300)
+        cids = [l["athlete_telegram_id"] for l in links]
+        if cids:
+            cusers = await db.users.find({"telegram_id": {"$in": cids}}, {"_id": 0}).to_list(len(cids))
+            lives = await db.workout_sessions.find(
+                {"athlete_telegram_id": {"$in": cids}, "status": "in_progress"}, {"_id": 0},
+            ).to_list(50)
+            by_client = {}
+            for lv in lives:
+                cur = by_client.get(lv.get("athlete_telegram_id"))
+                # «На паузе» показываем только если нет активной.
+                if not cur or (cur.get("paused") and not lv.get("paused")):
+                    by_client[lv.get("athlete_telegram_id")] = lv
+            plans = await db.plans.find(
+                {"athlete_telegram_id": {"$in": cids}, "status": "active"},
+                {"_id": 0, "id": 1, "name": 1, "athlete_telegram_id": 1, "current_week": 1},
+            ).to_list(300)
+            plan_by_client = {p["athlete_telegram_id"]: p for p in plans}
+            # Кто завершал тренировку за последние 3 дня — для бейджа «свежий».
+            since = (datetime.now(timezone.utc).date() - timedelta(days=2)).isoformat()
+            fresh = set()
+            async for row in db.workout_sessions.aggregate([
+                {"$match": {"athlete_telegram_id": {"$in": cids}, "status": "finished",
+                            "date": {"$gte": since}}},
+                {"$group": {"_id": "$athlete_telegram_id"}},
+            ]):
+                fresh.add(row["_id"])
+            for u in cusers:
+                cid = u.get("telegram_id")
+                lv = by_client.get(cid)
+                pl = plan_by_client.get(cid)
+                out["clients"].append({
+                    "telegram_id": cid,
+                    "name": u.get("first_name") or u.get("username") or f"Клиент {cid}",
+                    "username": u.get("username"),
+                    "live": _oracle_live_chip(lv, cid),
+                    "plan": ({"id": pl.get("id"), "name": pl.get("name"),
+                              "current_week": pl.get("current_week")} if pl else None),
+                    "trained_recently": cid in fresh,
+                })
+            out["clients"].sort(key=lambda c: (c["live"] is None,
+                                               not c.get("trained_recently"),
+                                               (c["name"] or "").lower()))
+    return out
+
+
+def _oracle_decorate(result: dict, ctx: dict, evidence: list, focus: dict,
+                     athlete: dict, live: Optional[dict], question: str) -> dict:
+    """Дополняет ответ структурами для UI (карточки, график, контекст).
+
+    Вынесено отдельно, чтобы обычный вопрос и ход чата отдавали РОВНО один и
+    тот же формат: клиент не должен знать, пришёл ответ из /ask или /chat.
+    """
+    result["context"] = oracle.summarize_context(ctx)
+    cited_set = set(result.get("cited") or [])
+    result["facts"] = [{"id": e["id"], "kind": e["kind"], "text": e["text"]}
+                       for e in evidence if e["id"] in cited_set][:12]
+    result["focus"] = {
+        "intent": focus.get("intent"),
+        "exercise": focus.get("exercise"),
+        "exercise_key": focus.get("exercise_key"),
+        "muscle_letter": focus.get("muscle_letter"),
+        "recovery": focus.get("recovery"),
+        "matches": focus.get("matches"),
+        "trend": focus.get("trend"),
+        "advice": focus.get("advice"),
+        "alerts": focus.get("alerts") or [],
+    }
+    result["workout_cards"] = focus.get("workout_cards") or []
+    result["progress_chart"] = focus.get("progress_chart") or []
+    result["suggest"] = focus.get("suggest") or None
+    result["live"] = focus.get("live") or None
+    result["balance"] = focus.get("balance") or []
+    result["records"] = focus.get("records") or []
+    result["summary"] = focus.get("summary") or {}
+    result["lifts"] = focus.get("lifts") or {}
+    result["stagnation"] = focus.get("stagnation") or []
+    # Сопоставляем фокусное упражнение со слагом справочника для кнопки «История».
+    # Только точное совпадение: приблизительное давало неверный раздел истории.
+    ex_name = (focus.get("exercise") or "").lower().strip()
+    ex_slug = (ctx.get("exercise_slugs") or {}).get(ex_name)
+    if not ex_slug:
+        for e in evidence:
+            if e["kind"] in ("record", "last") and e.get("data", {}).get("slug"):
+                ex_slug = e["data"]["slug"]
+                break
+    result["exercise_slug"] = ex_slug
+    result["athlete"] = athlete
+    if live:
+        result["live_session"] = {"id": live.get("id"), "mode": live.get("mode") or "plan",
+                                  "title": live.get("title"), "status": live.get("status")}
+    result["question"] = question
+    return result
+
+
+async def _oracle_store(result: dict, ctx: dict, evidence: list, kinds: list,
+                        target: int) -> None:
+    """Запоминает контекст ответа для кнопок «Применить» (кэш + Mongo)."""
+    result["answer_id"] = uuid.uuid4().hex
+    # Полная история не кладётся в запись ответа, но диапазоны весов нужны
+    # для повторной валидации при применении кнопки — сохраняем их.
+    stored_ctx = {k: v for k, v in ctx.items() if k != "sessions"}
+    stored_ctx["weight_bounds"] = oracle.weight_bounds(ctx.get("sessions") or [],
+                                                       ctx.get("live_session"))
+    await _oracle_remember(result["answer_id"], {
+        "result": result,
+        "ctx": stored_ctx,
+        "evidence": evidence, "kinds": kinds,
+        "viewer_telegram_id": ctx.get("viewer_telegram_id"),
+        "athlete_telegram_id": target,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+async def _oracle_evidence_payload(ctx: dict, athlete: dict, target: int,
+                                   live: Optional[dict], fast: bool,
+                                   question: str = "") -> dict:
+    """Общая сборка ответа Оракула: улики → ИИ (или ядро) → проверка → фокус."""
+    ctx["question"] = question
+    evidence, focus = oracle.build_evidence(ctx)
+    kinds = oracle.allowed_actions(ctx)
+
+    data = None
+    if not fast:
+        try:
+            messages = oracle.build_messages(ctx, evidence, question, kinds,
+                                             intent=focus.get("intent"))
+            # Жёсткий потолок ожидания: общий таймаут _ai_chat (180 с) для
+            # чата тренера недопустим — на 40-й секунде лучше отдать
+            # детерминированный ответ, чем держать спиннер.
+            content = await asyncio.wait_for(
+                _ai_chat(messages, temperature=0.2, request_timeout=_ORACLE_AI_TIMEOUT),
+                timeout=_ORACLE_AI_TIMEOUT + 5,  # +5 с запаса: таймаут httpx мягче
+            )
+            data = _extract_json(content)
+            if not isinstance(data, dict):
+                data = None
+        except asyncio.TimeoutError:
+            logger.warning("oracle: AI timeout after %.0fs, using deterministic core",
+                           _ORACLE_AI_TIMEOUT)
+            data = None
+        except Exception as e:
+            logger.warning(f"oracle: AI unavailable, using deterministic core: {e}")
+            data = None
+
+    if data:
+        result = oracle.verify_answer(data, evidence, kinds, ctx)
+        # Если модель не дала цитат или придумала числа — отвечаем фактами.
+        if not result.get("grounded"):
+            # Разделяем причины: ИИ ответил, но ответ не прошёл проверку чисел
+            # («ungrounded»), либо ИИ недоступен вовсе. Раньше оба случая
+            # помечались ai_unavailable, и интерфейс врал о причине.
+            result = oracle.fallback_answer(question, evidence, focus, ctx)
+            result["ai_unavailable"] = False
+            result["ungrounded"] = True
+            result["fallback_reason"] = "answer_not_grounded"
+    else:
+        result = oracle.fallback_answer(question, evidence, focus, ctx)
+        result["ai_unavailable"] = True
+        result["fallback_reason"] = "ai_unavailable"
+
+    _oracle_decorate(result, ctx, evidence, focus, athlete, live, question)
+    await _oracle_store(result, ctx, evidence, kinds, target)
+    return result
+
+
+@api_router.post("/oracle/ask")
+async def oracle_ask(payload: OracleAskReq, current: dict = Depends(get_current_user)):
+    """Задать вопрос ИИ-Оракулу по реальным данным тренировок.
+
+    Ответ всегда содержит ``facts`` (улики с упражнением/весом/датой/тренировкой)
+    и ``context`` (кто/где/какой режим). ``actions`` — предопределённые кнопки.
+    ``fast=true`` — ответ только детерминированным ядром (без ИИ), для панелей.
+    """
+    # Проверки и лимит — до _oracle_resolve: тот вытягивает 400 тренировок и
+    # каталог упражнений, и битый запрос раньше оплачивался полной ценой.
+    question = (payload.question or "").strip()
+    if len(question) < 2:
+        raise HTTPException(status_code=400, detail="Вопрос слишком короткий")
+    if len(question) > oracle.QUESTION_MAX_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Вопрос слишком длинный — не больше {oracle.QUESTION_MAX_CHARS} символов",
+        )
+    _oracle_rate_check(current["telegram_id"], fast=bool(payload.fast))
+    ctx, athlete, target, live, plan = await _oracle_resolve(payload, current)
+    return await _oracle_evidence_payload(ctx, athlete, target, live,
+                                          fast=bool(payload.fast), question=question)
+
+
+async def _oracle_agent_plan(ctx: dict, evidence: list, question: str, history: list,
+                              agent_id: str, deadline: float) -> tuple:
+    """Шаг агента «план»: какие инструменты вызвать, чтобы ответить точнее.
+
+    Планировщик — отдельный дешёвый вызов. Он необязателен: таймаут, пустой
+    план или невалидный JSON просто означают «отвечаем по уже собранным
+    уликам», а не ошибку для пользователя.
+    """
+    budget = min(_ORACLE_PLANNER_TIMEOUT, max(4.0, deadline - time.monotonic() - 8.0))
+    try:
+        messages = oracle_chat.build_planner_messages(ctx, evidence, question, history, agent_id)
+        content = await asyncio.wait_for(
+            _ai_chat(messages, temperature=0.1, request_timeout=budget),
+            timeout=budget + 3.0,
+        )
+        calls = oracle_chat.parse_plan(content)
+    except asyncio.TimeoutError:
+        logger.info("oracle agent: planner timeout, using base evidence")
+        return [], []
+    except Exception as e:
+        logger.info(f"oracle agent: planner skipped: {e}")
+        return [], []
+    if not calls:
+        return [], []
+    return oracle_chat.run_plan(ctx, calls, evidence)
+
+
+async def _oracle_chat_answer(ctx: dict, evidence: list, question: str, kinds: list,
+                              history: list, agent_id: str, steps: list,
+                              deadline: float) -> Optional[dict]:
+    """Финальный ответ модели в чате с учётом истории и работы инструментов."""
+    remaining = deadline - time.monotonic()
+    if remaining < 6.0:
+        return None
+    timeout = max(6.0, min(_ORACLE_AI_TIMEOUT, remaining))
+    try:
+        messages = oracle_chat.build_answer_messages(
+            ctx, evidence, question, kinds, history, agent_id, steps)
+        content = await asyncio.wait_for(
+            _ai_chat(messages, temperature=0.2, request_timeout=timeout),
+            timeout=timeout + 4.0,
+        )
+        data = _extract_json(content)
+        return data if isinstance(data, dict) else None
+    except asyncio.TimeoutError:
+        logger.warning("oracle chat: AI timeout after %.0fs", timeout)
+        return None
+    except Exception as e:
+        logger.warning(f"oracle chat: AI unavailable: {e}")
+        return None
+
+
+_ORACLE_THREAD_MAX_MESSAGES = 60
+
+
+def _oracle_slim_answer(result: dict) -> dict:
+    """Ответ для истории треда: без служебного контекста, но со всем для UI."""
+    keys = ("answer", "cited", "decision", "reason", "actions", "followup", "highlights",
+            "grounded", "ai_unavailable", "ungrounded", "fallback_reason",
+            "intent", "fallback", "facts", "focus",
+            "workout_cards", "progress_chart", "suggest", "live", "balance", "records",
+            "summary", "lifts", "stagnation", "exercise_slug", "answer_id", "question",
+            "steps", "agent", "follow_ups", "live_session", "athlete")
+    return {k: result[k] for k in keys if k in result}
+
+
+async def _oracle_thread_append(telegram_id: int, athlete_id: int, thread_id: Optional[str],
+                                agent_id: str, question: str, result: dict) -> str:
+    """Дописывает ход в тред чата. Возвращает id треда.
+
+    Тред хранится в Mongo, а не в памяти процесса: история чата не должна
+    исчезать после рестарта бэкенда. Ошибка записи не ломает ответ — чат
+    просто не сохранится в историю.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    title = oracle_chat.title_from_question(question)
+    try:
+        doc = None
+        if thread_id:
+            doc = await db.oracle_threads.find_one(
+                {"id": thread_id, "telegram_id": telegram_id}, {"_id": 0})
+        if not doc:
+            thread_id = uuid.uuid4().hex
+            doc = {"id": thread_id, "telegram_id": telegram_id, "athlete_id": athlete_id,
+                   "agent": agent_id, "title": title, "created_at": now, "updated_at": now,
+                   "messages": []}
+            await db.oracle_threads.insert_one(dict(doc))
+        messages = list(doc.get("messages") or [])
+        # Повторная отправка того же вопроса (кнопка «Повторить») не должна
+        # оставлять в треде два одинаковых сообщения подряд: если вопрос уже
+        # был последним и ответа ещё нет — просто дописываем ответ.
+        if (messages and messages[-1].get("role") == "user"
+                and (messages[-1].get("content") or "").strip() == question.strip()):
+            messages.append({"role": "assistant", "content": result.get("answer") or "",
+                             "answer": _oracle_slim_answer(result), "created_at": now})
+            messages = messages[-_ORACLE_THREAD_MAX_MESSAGES:]
+            await db.oracle_threads.update_one(
+                {"id": thread_id},
+                {"$set": {"messages": messages, "updated_at": now, "agent": agent_id}},
+            )
+            return thread_id
+        messages.append({"role": "user", "content": question, "created_at": now})
+        messages.append({"role": "assistant", "content": result.get("answer") or "",
+                         "answer": _oracle_slim_answer(result), "created_at": now})
+        messages = messages[-_ORACLE_THREAD_MAX_MESSAGES:]
+        await db.oracle_threads.update_one(
+            {"id": thread_id},
+            {"$set": {"messages": messages, "updated_at": now, "agent": agent_id,
+                      "title": doc.get("title") or title,
+                      "athlete_id": athlete_id}},
+        )
+    except Exception as e:
+        logger.warning(f"oracle thread append failed: {e}")
+        return thread_id or ""
+    return thread_id
+
+
+@api_router.get("/oracle/agents")
+async def oracle_agents(current: dict = Depends(get_current_user)):
+    """Роли-агенты и быстрые задачи для пустого состояния чата."""
+    return oracle_chat.list_agents()
+
+
+@api_router.post("/oracle/chat")
+async def oracle_chat_turn(payload: OracleChatReq, current: dict = Depends(get_current_user)):
+    """Ход многоходового чата Оракула.
+
+    Отличие от ``/oracle/ask``: приходит вся история диалога и роль-агент.
+    Агенты с инструментами сначала планируют проверки (рекорды, объём,
+    восстановление, история упражнения…), затем отвечают — но правила те же:
+    числа только из улик, действия только из белого списка.
+    """
+    me = current["telegram_id"]
+    raw = payload.messages if isinstance(payload.messages, list) else []
+    if not raw:
+        raise HTTPException(status_code=400, detail="Пустое сообщение")
+    raw = raw[-60:]
+    # Последняя реплика пользователя — сам вопрос; всё до неё — история.
+    last_user_idx = -1
+    for i, m in enumerate(raw):
+        if isinstance(m, dict) and m.get("role") == "user":
+            last_user_idx = i
+    if last_user_idx < 0:
+        raise HTTPException(status_code=400, detail="Нет вопроса в сообщении")
+    question = oracle_chat.last_user_question(raw[last_user_idx:])
+    if len(question) < 2:
+        raise HTTPException(status_code=400, detail="Вопрос слишком короткий")
+    if len(question) > oracle_chat.MAX_QUESTION_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Вопрос слишком длинный — не больше {oracle_chat.MAX_QUESTION_CHARS} символов")
+    history = oracle_chat.normalize_history(raw[:last_user_idx])
+    # Лимит считаем до резолва и всегда — fast тоже стоит Mongo-обхода.
+    _oracle_rate_check(me, fast=bool(payload.fast))
+
+    req = OracleAskReq(question=question, athlete_id=payload.athlete_id,
+                       session_id=payload.session_id, plan_id=payload.plan_id,
+                       fast=payload.fast)
+    ctx, athlete, target, live, plan = await _oracle_resolve(req, current)
+    # Уточнение вроде «а в приседе?» без склейки с прошлым вопросом теряет
+    # фокус. Но склейка не должна перебивать упражнение, названное в текущем
+    # вопросе: сначала ищем фокус в нём самом, и только если объекта нет —
+    # подмешиваем прошлый вопрос.
+    ctx["question"] = question
+    evidence, focus = oracle.build_evidence(ctx)
+    if not focus.get("exercise") and not focus.get("matches"):
+        merged = oracle_chat.followup_context_question(question, history)
+        if merged != question:
+            ctx["question"] = merged
+            evidence, focus = oracle.build_evidence(ctx)
+    # Склейка уточнений не должна перебивать смысл ПОСЛЕДНЕЙ строки: в
+    # «Какой рекорд в жиме?\nА сколько подходов?» реально спрашивают про
+    # объём, а интент брался из склеенной строки и уводил ответ в рекорд.
+    tail = (question or "").strip().splitlines()[-1] if (question or "").strip() else ""
+    intent = oracle.detect_intent(tail) if tail else "unknown"
+    ctx["intent"] = intent if intent != "unknown" else focus.get("intent")
+    kinds = oracle.allowed_actions(ctx)
+    agent_id = oracle_chat.agent_id_of(payload.agent)
+    agent = oracle_chat.agent_meta(agent_id)
+
+    deadline = time.monotonic() + _ORACLE_AGENT_BUDGET
+    steps: list = []
+    data = None
+    if not payload.fast:
+        if agent.get("tools"):
+            extra, steps = await _oracle_agent_plan(ctx, evidence, question, history,
+                                                    agent_id, deadline)
+            if extra:
+                evidence = evidence + extra
+        data = await _oracle_chat_answer(ctx, evidence, question, kinds, history,
+                                         agent_id, steps, deadline)
+
+    if data:
+        result = oracle.verify_answer(data, evidence, kinds, ctx)
+        if not result.get("grounded"):
+            result = oracle.fallback_answer(question, evidence, focus, ctx)
+            result["ai_unavailable"] = False
+            result["ungrounded"] = True
+            result["fallback_reason"] = "answer_not_grounded"
+            if not payload.fast:
+                logger.info("oracle chat: answer from model was not grounded, used facts")
+    else:
+        result = oracle.fallback_answer(question, evidence, focus, ctx)
+        result["ai_unavailable"] = True
+        result["fallback_reason"] = "ai_unavailable"
+
+    _oracle_decorate(result, ctx, evidence, focus, athlete, live, question)
+    result["agent"] = {"id": agent_id, "name": agent["name"], "accent": agent["accent"]}
+    result["steps"] = steps
+    result["follow_ups"] = oracle_chat.follow_ups(focus, result, agent_id, ctx)
+    await _oracle_store(result, ctx, evidence, kinds, target)
+    result["thread_id"] = await _oracle_thread_append(
+        me, target, payload.thread_id, agent_id, question, result)
+    return result
+
+
+@api_router.get("/oracle/threads")
+async def oracle_threads(athlete_id: Optional[int] = None,
+                         current: dict = Depends(get_current_user)):
+    """Список последних чатов: заголовок, агент, когда обновлён."""
+    query = {"telegram_id": current["telegram_id"]}
+    if athlete_id:
+        query["athlete_id"] = athlete_id
+    # Список — только превью: сами сообщения не тянем (тред может быть
+    # длинным), но количество отдаём, чтобы в истории было видно объём.
+    cursor = db.oracle_threads.aggregate([
+        {"$match": query},
+        {"$sort": {"updated_at": -1}},
+        {"$limit": 30},
+        {"$project": {
+            "_id": 0, "id": 1, "title": 1, "agent": 1, "athlete_id": 1,
+            "created_at": 1, "updated_at": 1,
+            "messages_count": {"$size": {"$ifNull": ["$messages", []]}},
+        }},
+    ])
+    docs = await cursor.to_list(30)
+    return {"threads": docs}
+
+
+@api_router.get("/oracle/threads/{thread_id}")
+async def oracle_thread(thread_id: str, current: dict = Depends(get_current_user)):
+    """Полный тред: сообщения и сохранённые ответы (для восстановления UI)."""
+    doc = await db.oracle_threads.find_one(
+        {"id": thread_id, "telegram_id": current["telegram_id"]}, {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Чат не найден")
+    return doc
+
+
+@api_router.delete("/oracle/threads/{thread_id}")
+async def oracle_thread_delete(thread_id: str, current: dict = Depends(get_current_user)):
+    res = await db.oracle_threads.delete_one(
+        {"id": thread_id, "telegram_id": current["telegram_id"]})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Чат не найден")
+    return {"ok": True}
+
+
+@api_router.get("/oracle/dashboard")
+async def oracle_dashboard(athlete_id: Optional[int] = None,
+                           current: dict = Depends(get_current_user)):
+    """Кабинет тренера: KPI, баланс групп, базовые, рекорды, застой, план, подсказка.
+
+    Полностью детерминированный ответ — открывается мгновенно, без ИИ.
+    В ``answer_id`` — дескриптор контекста: быстрые кнопки панели
+    (отметить подход / пауза / завершить) применяются через /oracle/apply.
+    """
+    # Панели — тоже вход в Оракул: они тянут полный контекст (400 тренировок),
+    # поэтому у них общий лимит, иначе один клиент занимал единственный воркер.
+    _oracle_rate_check(current["telegram_id"], fast=True)
+    req = OracleAskReq(question="", athlete_id=athlete_id, fast=True)
+    ctx, athlete, target, live, plan = await _oracle_resolve(req, current)
+    payload = oracle.build_dashboard(ctx)
+    payload["context"] = oracle.summarize_context(ctx)
+    payload["athlete"]["name"] = athlete.get("name")
+    payload["viewer_is_coach"] = ctx.get("viewer_is_coach")
+
+    # Запоминаем контекст как «ответ» панели: кнопки панели применяются
+    # тем же проверенным путём, что и кнопки чата.
+    kinds = ["open_stats"]
+    if live:
+        kinds = ["session_mark_set_done", "session_finish", "session_pause"] + kinds
+    if plan:
+        kinds.append("open_plan")
+    if plan and ctx.get("allow_plan_edit"):
+        kinds.append("plan_add_exercise")
+    kinds.append("diary_start_session")
+    payload["can_edit_plan"] = bool(ctx.get("allow_plan_edit"))
+    stored_ctx = {k: v for k, v in ctx.items() if k != "sessions"}
+    stored_ctx["weight_bounds"] = oracle.weight_bounds(ctx.get("sessions") or [],
+                                                       ctx.get("live_session"))
+    dashboard_id = uuid.uuid4().hex
+    payload["answer_id"] = dashboard_id
+    await _oracle_remember(dashboard_id, {
+        "result": payload,
+        "ctx": stored_ctx,
+        "evidence": [], "kinds": kinds,
+        "viewer_telegram_id": current["telegram_id"],
+        "athlete_telegram_id": target,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return payload
+
+
+@api_router.get("/oracle/brief")
+async def oracle_brief(athlete_id: Optional[int] = None,
+                       current: dict = Depends(get_current_user)):
+    """Режим «показать клиенту»: красивая выжимка достижений и следующий шаг."""
+    _oracle_rate_check(current["telegram_id"], fast=True)
+    req = OracleAskReq(question="", athlete_id=athlete_id, fast=True)
+    ctx, athlete, target, live, plan = await _oracle_resolve(req, current)
+    payload = oracle.client_brief(ctx)
+    payload["athlete"]["name"] = athlete.get("name")
+    payload["context"] = oracle.summarize_context(ctx)
+    return payload
+
+
+@api_router.post("/oracle/suggest")
+async def oracle_suggest(payload: OracleSuggestReq, current: dict = Depends(get_current_user)):
+    """Собрать следующую тренировку из реальной истории атлета.
+
+    Возвращает карточки упражнений с весами по правилу двойной прогрессии;
+    их можно применить в план или в дневник существующими ручками.
+    """
+    letter = (payload.letter or "").strip().upper() or None
+    if letter and letter not in oracle.LETTER_ORDER:
+        raise HTTPException(status_code=400, detail="Неизвестная группа мышц")
+    _oracle_rate_check(current["telegram_id"], fast=True)
+    req = OracleAskReq(question="", athlete_id=payload.athlete_id, fast=True)
+    ctx, athlete, target, live, plan = await _oracle_resolve(req, current)
+    limit = max(2, min(7, int(payload.max_exercises or 5)))
+    suggestion = oracle.suggest_workout(ctx, target_letter=letter, max_exercises=limit)
+    suggestion["athlete"] = athlete
+    suggestion["context"] = oracle.summarize_context(ctx)
+    suggestion["plan"] = ({"id": plan.get("id"), "name": plan.get("name"),
+                           "week": plan.get("current_week")} if plan else None)
+    suggestion["can_edit_plan"] = bool(ctx.get("allow_plan_edit"))
+    suggestion["alerts"] = oracle.build_alerts(ctx)
+
+    # Дескриптор предложения: кнопки «записать в дневник» / «добавить в план»
+    # применяются через /oracle/apply тем же проверенным путём.
+    kinds = ["open_stats", "diary_start_session"]
+    if live:
+        kinds = ["session_finish", "session_pause", "session_add_exercise"] + kinds
+    if plan and ctx.get("allow_plan_edit"):
+        kinds += ["plan_add_exercise", "plan_exercise_update"]
+
+    # Куда именно в плане класть упражнения: текущая неделя и первый
+    # не-отдых. Без этого клиент подставлял «день 1» наугад.
+    plan_day = None
+    if plan:
+        weeks = plan.get("weeks") or []
+        week_no = plan.get("current_week") or 1
+        wk = next((w for w in weeks if w.get("week_index") == week_no), weeks[0] if weeks else None)
+        if wk:
+            days = [d for d in (wk.get("days") or []) if not d.get("is_rest")]
+            if days:
+                plan_day = {"week": wk.get("week_index"), "day": days[0].get("day_index"),
+                            "title": days[0].get("title") or ""}
+    suggestion["plan_day"] = plan_day
+    stored_ctx = {k: v for k, v in ctx.items() if k != "sessions"}
+    stored_ctx["weight_bounds"] = oracle.weight_bounds(ctx.get("sessions") or [],
+                                                       ctx.get("live_session"))
+    suggest_id = uuid.uuid4().hex
+    suggestion["answer_id"] = suggest_id
+    await _oracle_remember(suggest_id, {
+        "result": suggestion,
+        "ctx": stored_ctx,
+        "evidence": [], "kinds": kinds,
+        "viewer_telegram_id": current["telegram_id"],
+        "athlete_telegram_id": target,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return suggestion
+
+
+# Действия, которые нельзя применять дважды: они пишут данные.
+_ORACLE_ONE_SHOT = {
+    "session_set", "session_mark_set_done", "session_scheme", "session_add_exercise",
+    "session_finish", "session_pause", "diary_start_session",
+    "plan_exercise_update", "plan_add_exercise", "plan_create",
+}
+
+
+async def _oracle_mark_used(answer_id: str, kind: str) -> None:
+    """Отмечает однажды применённое действие в дескрипторе ответа.
+
+    Дескриптор живёт в Mongo с TTL 7 дней, поэтому пометка переживает рестарт
+    и общая для всех воркеров: кнопка «Применить» работает ровно один раз.
+    """
+    try:
+        doc = await db.oracle_answers.find_one({"_id": answer_id})
+        if not doc:
+            return
+        await db.oracle_answers.update_one(
+            {"_id": answer_id}, {"$addToSet": {"used_kinds": kind}})
+        cached = _oracle_answers.get(answer_id)
+        if cached:
+            cached["used_kinds"] = list(dict.fromkeys(list(cached.get("used_kinds") or []) + [kind]))
+    except Exception as e:
+        logger.warning(f"oracle_mark_used: {e}")
+
+
+def _oracle_recheck_set(fresh: dict, order: int, set_index: int,
+                        weight=None, reps=None) -> None:
+    """Проверяет, что подход в свежей сессии всё ещё тот, о котором говорил ответ.
+
+    Ответ мог предлагать «повесить 102,5 кг», а тренер к этому моменту уже
+    записал другой вес. Молча перезаписывать чужие данные нельзя.
+    """
+    logs = []
+    for ex in (fresh.get("exercises") or []):
+        if not isinstance(ex, dict):
+            continue
+        if oracle._to_int(ex.get("order")) != order:
+            continue
+        logs = oracle._dicts(ex.get("set_logs"))
+        break
+    if not logs or set_index >= len(logs):
+        raise HTTPException(status_code=409,
+                            detail="Подход уже изменился — спросите Оракула заново")
+    row = logs[set_index]
+    if row.get("done"):
+        raise HTTPException(status_code=409, detail="Этот подход уже отмечен выполненным")
+    if weight is not None and oracle._to_float(row.get("weight")) not in (None, 0) \
+            and abs(oracle._to_float(row.get("weight")) - float(weight)) > 0.01:
+        raise HTTPException(status_code=409,
+                            detail="Данные изменились — спросите Оракула заново")
+    if reps is not None and oracle._to_int(row.get("reps")) not in (None, 0) \
+            and oracle._to_int(row.get("reps")) != int(reps):
+        raise HTTPException(status_code=409,
+                            detail="Данные изменились — спросите Оракула заново")
+
+
+@api_router.post("/oracle/apply")
+async def oracle_apply(payload: OracleApplyReq, current: dict = Depends(get_current_user)):
+    """Применить кнопку Оракула через существующие ACL-проверенные ручки.
+
+    Действие повторно валидируется против исходного контекста ответа: даже если
+    клиент подменит параметры, вес/упражнение/сессия должны совпадать с тем,
+    что было предложено.
+    """
+    rec = await _oracle_recall(payload.answer_id or "")
+    if not rec:
+        raise HTTPException(status_code=404, detail="Ответ Оракула не найден или устарел")
+    if rec["viewer_telegram_id"] != current["telegram_id"]:
+        raise HTTPException(status_code=403, detail="Этот ответ принадлежит другому пользователю")
+    ctx = rec["ctx"]
+    target = ctx["athlete"]["telegram_id"]
+    if current["telegram_id"] != target and not await _is_coach_of(current["telegram_id"], target):
+        raise HTTPException(status_code=403, detail="Нет доступа к этому спортсмену")
+
+    action = payload.action or {}
+    kind = str(action.get("kind") or "").strip()
+    if kind not in rec["kinds"] or kind not in oracle.ACTION_REGISTRY:
+        raise HTTPException(status_code=400, detail="Действие недоступно в этом контексте")
+
+    # Одноразовость: повторное нажатие «Применить» создавало вторую тренировку
+    # или второй подход. Помечаем применённые действия и отвечаем 409, а не
+    # молча дублируем запись. Читающие переходы (open_*) не блокируем.
+    used = list(rec.get("used_kinds") or [])
+    if kind in _ORACLE_ONE_SHOT and kind in used:
+        raise HTTPException(status_code=409, detail="Это действие уже применено")
+    actions = oracle.validate_actions([action], rec["kinds"], ctx)
+    if not actions:
+        raise HTTPException(status_code=422, detail="Параметры действия не подтверждены данными")
+    clean = actions[0]["params"]
+    live = ctx.get("live_session") or {}
+    actor = "coach" if current["telegram_id"] != target else "athlete"
+    by = current["telegram_id"] if actor == "coach" else None
+
+    if kind in ("session_set", "session_mark_set_done", "session_scheme", "session_add_exercise"):
+        if not live.get("id"):
+            raise HTTPException(status_code=409, detail="Активная тренировка уже завершена")
+        fresh = await db.workout_sessions.find_one({"id": live["id"]}, {"_id": 0})
+        if not fresh or fresh.get("status") != "in_progress":
+            raise HTTPException(status_code=409, detail="Активная тренировка уже завершена")
+        if kind == "session_set":
+            # Перед записью сверяем, что подход всё ещё тот же: между ответом и
+            # нажатием тренер мог изменить схему, и «102,5 кг» легли бы в чужую
+            # строку.
+            _oracle_recheck_set(fresh, clean["order"], clean["set_index"],
+                                clean.get("weight"), clean.get("reps"))
+            s = await log_session_set(live["id"], clean["order"], clean["set_index"],
+                                      SetLogReq(done=True, weight=clean["weight"], reps=clean["reps"]),
+                                      actor, by, current)
+        elif kind == "session_mark_set_done":
+            _oracle_recheck_set(fresh, clean["order"], clean["set_index"])
+            s = await log_session_set(live["id"], clean["order"], clean["set_index"],
+                                      SetLogReq(done=True), actor, by, current)
+        elif kind == "session_scheme":
+            s = await db.workout_sessions.find_one({"id": live["id"]}, {"_id": 0})
+            exs = copy.deepcopy(s.get("exercises") or [])
+            ex = next((e for e in exs if e.get("order") == clean["order"]), None)
+            if not ex:
+                raise HTTPException(status_code=404, detail="Упражнение не найдено")
+            ex["sets_scheme"] = clean["sets_scheme"]
+            ex["set_logs"] = _expand_set_logs(clean["sets_scheme"])
+            res = await db.workout_sessions.update_one(
+                {"id": live["id"], "version": s.get("version") or 0},
+                {"$set": {"exercises": exs, "stats": _session_stats(dict(s, exercises=exs)),
+                          "version": (s.get("version") or 0) + 1,
+                          "last_event_at": datetime.now(timezone.utc).isoformat()}},
+            )
+            if res.matched_count == 0:
+                raise HTTPException(status_code=409, detail="Тренировка изменена, попробуйте ещё раз")
+            s = await db.workout_sessions.find_one({"id": live["id"]}, {"_id": 0})
+            await _rt_session(s.get("plan_id"), "session.updated", s)
+        else:  # session_add_exercise
+            exs = copy.deepcopy(fresh.get("exercises") or [])
+            name = clean["exercise_name"]
+            cat = await _diary_catalog(target)
+            match = _resolve_catalog_ex(name, None, cat)
+            ex = {
+                "order": len(exs), "exercise_name": name,
+                "exercise_id": match.get("id") if match else None,
+                "exercise_slug": match.get("slug") if match else None,
+                "muscle_group": clean.get("muscle_group") or (match or {}).get("muscle_group"),
+                "status": "pending", "is_accessory": False,
+                "sets_scheme": clean.get("sets_scheme") or [],
+                "set_logs": _expand_set_logs(clean.get("sets_scheme") or []),
+            }
+            exs.append(ex)
+            res = await db.workout_sessions.update_one(
+                {"id": live["id"], "version": fresh.get("version") or 0},
+                {"$set": {"exercises": exs, "stats": _session_stats(dict(fresh, exercises=exs)),
+                          "version": (fresh.get("version") or 0) + 1,
+                          "last_event_at": datetime.now(timezone.utc).isoformat()}},
+            )
+            if res.matched_count == 0:
+                raise HTTPException(status_code=409, detail="Тренировка изменена")
+            s = await db.workout_sessions.find_one({"id": live["id"]}, {"_id": 0})
+            await _rt_session(s.get("plan_id"), "session.updated", s)
+        await _oracle_mark_used(payload.answer_id, kind)
+        return {"ok": True, "kind": kind, "session": _serialize_session(s)}
+
+    if kind in ("session_finish", "session_pause"):
+        if not live.get("id"):
+            raise HTTPException(status_code=409, detail="Активная тренировка не найдена")
+        fresh = await db.workout_sessions.find_one({"id": live["id"]}, {"_id": 0})
+        if not fresh or fresh.get("status") != "in_progress":
+            raise HTTPException(status_code=409, detail="Активная тренировка уже завершена")
+        if kind == "session_finish":
+            s = await finish_session(live["id"], current)
+        else:
+            s = await pause_session(live["id"], resume=bool(fresh.get("paused")), current_user=current)
+        await _oracle_mark_used(payload.answer_id, kind)
+        return {"ok": True, "kind": kind, "session": s}
+
+    if kind == "diary_start_session":
+        cat = await _diary_catalog(target)
+        items = clean.get("exercises") or []
+        diary_exs = []
+        for item in items:
+            name = item["exercise_name"]
+            match = _resolve_catalog_ex(name, None, cat)
+            diary_exs.append(DiaryExerciseIn(**{
+                "name": name,
+                "exercise_id": match.get("id") if match else None,
+                "exercise_slug": match.get("slug") if match else None,
+                "muscle_group": item.get("muscle_group") or (match.get("muscle_group") if match else None),
+                "lift_group": match.get("lift_group") if match else None,
+                "sets_scheme": item["sets_scheme"],
+            }))
+        if not diary_exs:
+            raise HTTPException(status_code=422, detail="Нет упражнений для записи")
+        payload_diary = DiarySessionCreate(
+            date=_app_today().isoformat(),
+            title=clean["title"], status="finished", exercises=diary_exs,
+        )
+        session, diff = await _diary_create_impl(
+            athlete_id=target, payload=payload_diary, actor=actor,
+            coach_id=current["telegram_id"] if actor == "coach" else await _resolve_athlete_coach(target),
+            started_by=actor, source_default="oracle",
+        )
+        await _oracle_mark_used(payload.answer_id, kind)
+        return {"ok": True, "kind": kind, "session": _serialize_session(session), "difficulty": diff}
+
+    if kind in ("plan_exercise_update", "plan_add_exercise"):
+        plan = ctx.get("plan") or {}
+        if not plan.get("id"):
+            raise HTTPException(status_code=404, detail="План не найден")
+        fresh = await db.plans.find_one({"id": plan["id"]}, {"_id": 0})
+        if not fresh:
+            raise HTTPException(status_code=404, detail="План не найден")
+        await _assert_can_edit_plan(current, fresh)
+        weeks = copy.deepcopy(fresh.get("weeks") or [])
+        # План мог измениться между ответом Оракула и нажатием кнопки.
+        # next(...) без default бросал StopIteration → 500; отдаём понятный 409.
+        week = next((w for w in weeks if w.get("week_index") == clean["week"]), None)
+        if week is None:
+            week = next((w for w in weeks if w.get("week_index")), None)
+        if week is None:
+            raise HTTPException(status_code=409, detail="В плане нет недель — откройте план и добавьте дни")
+        clean["week"] = week.get("week_index")
+        day = next((d for d in week.get("days") or [] if d.get("day_index") == clean["day"]), None)
+        if day is None:
+            day = next((d for d in week.get("days") or [] if not d.get("is_rest")), None)
+        if day is None:
+            raise HTTPException(status_code=409,
+                                detail="В этой неделе плана нет тренировочного дня")
+        clean["day"] = day.get("day_index")
+        exs = day.get("exercises") or []
+        if kind == "plan_exercise_update":
+            ex = next((e for e in exs if e.get("order") == clean["order"]), None)
+            if ex is None:
+                raise HTTPException(status_code=409,
+                                    detail="Упражнение уже удалено из плана — обновите кабинет")
+            ex["sets_scheme"] = clean["sets_scheme"]
+            ex["target_sets"] = sum(r["sets"] for r in clean["sets_scheme"])
+        else:
+            name = clean["exercise_name"]
+            cat = await _diary_catalog(target)
+            match = _resolve_catalog_ex(name, None, cat)
+            exs.append({
+                "order": len(exs), "exercise_name": name,
+                "exercise_id": match.get("id") if match else None,
+                "exercise_slug": match.get("slug") if match else None,
+                "muscle_group": (match or {}).get("muscle_group"),
+                "target_sets": sum(r["sets"] for r in clean.get("sets_scheme") or []),
+                "sets_scheme": clean.get("sets_scheme") or [],
+                "is_accessory": False,
+                # Метка источника: по ней добавленное Оракулом легко найти
+                # и откатить, если тренер передумал.
+                "source": "oracle",
+                "added_at": datetime.now(timezone.utc).isoformat(),
+            })
+        day["exercises"] = exs
+        updated = await _save_plan_weeks(plan["id"], weeks)
+        await _rt_plan(plan["id"], "plan.updated", {"week_index": clean["week"],
+                                                     "day_index": clean["day"]})
+        await _oracle_mark_used(payload.answer_id, kind)
+        return {"ok": True, "kind": kind, "plan": updated}
+
+    # Навигационные действия не меняют данные — фронтенд обрабатывает их сам.
+    return {"ok": True, "kind": kind, "navigate": True, "params": clean}
 
 
 # --- ИИ-агент: разбор записи, анализ, недельные советы, чат, генерация -------
@@ -7778,29 +11706,44 @@ _DIARY_NEXT_SYSTEM = (
 
 
 def _diary_map_exercises(data_exercises, cat):
-    """Маппит массив упражнений из ответа ИИ в формат DiaryExerciseIn (+ каталог)."""
+    """Маппит упражнения из ответа ИИ в формат DiaryExerciseIn (+ каталог).
+
+    Название из ответа сохраняем как есть: близкое (fuzzy) совпадение с
+    каталогом используется только для подсказки группы мышц, но НЕ подменяет
+    название — иначе запись тренера/атлета превращалась бы в «чужое»
+    упражнение, а статистика уезжала на другой slug.
+    """
     out = []
-    for e in (data_exercises or [])[:30]:
-        nm = str(e.get("name") or "").strip()
+    for e in (data_exercises or [])[:DIARY_MAX_EXERCISES]:
+        nm = str(e.get("name") or "").strip()[:120]
         if not nm:
             continue
         match = _resolve_catalog_ex(nm, None, cat)
+        cat_name = ((match or {}).get("name") or "").strip()
+        exact = bool(cat_name) and cat_name.lower() == nm.lower()
         scheme = _norm_scheme([{"weight": s.get("weight"), "sets": s.get("sets"), "reps": s.get("reps")}
                                for s in (e.get("sets") or [])])
         lg = e.get("lift_group")
-        if lg not in ("squat", "bench", "deadlift"):
+        if lg not in _LIFT_GROUPS:
             lg = None
         has_w = any(s.get("weight") for s in scheme)
-        mg = e.get("muscle_group")
-        if match and (match.get("muscle_groups") or []):
-            mg = match["muscle_groups"][0]
+        mg = _valid_muscle_group(e.get("muscle_group"))
+        if not mg and match:
+            groups = match.get("muscle_groups") or []
+            mg = _valid_muscle_group(groups[0]) if groups else None
+        rest = e.get("rest_seconds")
+        try:
+            rest = max(0, min(900, int(rest))) if rest is not None else None
+        except (TypeError, ValueError):
+            rest = None
         out.append({
-            "name": (match or {}).get("name") or nm,
-            "exercise_slug": (match or {}).get("slug"),
+            "name": nm,
+            "exercise_slug": (match or {}).get("slug") if exact else None,
+            "exercise_id": (match or {}).get("id") if exact else None,
             "muscle_group": mg,
             "lift_group": lg,
             "is_accessory": bool(e.get("is_accessory")) and not has_w,
-            "rest_seconds": e.get("rest_seconds"),
+            "rest_seconds": rest,
             "sets_scheme": scheme,
         })
     return out
@@ -7908,8 +11851,12 @@ async def diary_agent_weekly(current: dict = Depends(get_current_user)):
             if not nm:
                 continue
             match = _resolve_catalog_ex(nm, None, cat)
-            recs.append({"name": (match or {}).get("name") or nm, "exercise_slug": (match or {}).get("slug"),
-                         "muscle_group": r.get("muscle_group"), "reason": str(r.get("reason") or "")[:200]})
+            cat_name = ((match or {}).get("name") or "").strip()
+            exact = bool(cat_name) and cat_name.lower() == nm.lower()
+            recs.append({"name": nm,
+                         "exercise_slug": (match or {}).get("slug") if exact else None,
+                         "muscle_group": _valid_muscle_group(r.get("muscle_group")),
+                         "reason": str(r.get("reason") or "")[:200]})
         return {
             "volume": vol,
             "assessment": str(data.get("assessment") or "")[:500],
@@ -8271,9 +12218,618 @@ async def get_exercise_history(
         "history": history
     }
 
+# ============================================================================
+# ИМПОРТ ИСТОРИИ ТРЕНИРОВОК ИЗ ЗАМЕТОК ТРЕНЕРА (coach notes → workout history)
+#
+# Поток: заметка (свободный текст) → ИИ с системным промптом → системный вид
+# приложения (workout_sessions с mode="diary", status="finished") → привязка к
+# существующему клиенту либо к новому (placeholder + именной код доступа).
+# ============================================================================
+
+NOTE_IMPORT_MAX_TEXT = note_import.MAX_NOTE_CHARS
+NOTE_IMPORT_DRAFT_COLLECTION = "note_import_drafts"
+
+
+def _assert_coach_self(current: dict, coach_id: int) -> None:
+    """IDOR + режим тренера: заметки обрабатывает только сам тренер."""
+    if current.get("telegram_id") != coach_id:
+        raise HTTPException(status_code=403, detail="Нет доступа")
+    _assert_coach_mode(current)
+
+
+def _note_preset(preset: Optional[str]) -> str:
+    p = (preset or "traincee").strip().lower()
+    return p if p in ("traincee", "online_client", "standalone") else "traincee"
+
+
+def _note_totals(workouts: list) -> dict:
+    """Сводка предпросмотра: тренировки/упражнения/подходы/тоннаж."""
+    sets = tonnage = 0
+    exercises = 0
+    for w in workouts or []:
+        for e in w.get("exercises") or []:
+            exercises += 1
+            for row in e.get("sets_scheme") or []:
+                n = int(row.get("sets") or 0)
+                sets += n
+                tonnage += float(row.get("weight") or 0) * float(row.get("reps") or 0) * n
+    return {"workouts": len(workouts or []), "exercises": exercises,
+            "sets": sets, "tonnage": round(tonnage)}
+
+
+def _note_draft_public(draft: dict) -> dict:
+    workouts = draft.get("workouts") or []
+    return {
+        "draft_id": draft.get("id"),
+        "coach_telegram_id": draft.get("coach_telegram_id"),
+        "client_name": draft.get("client_name"),
+        "athlete_telegram_id": draft.get("athlete_telegram_id"),
+        "workouts": workouts,
+        "preview": note_import.preview_workouts(workouts),
+        "totals": _note_totals(workouts),
+        "warnings": draft.get("warnings") or [],
+        "merges": draft.get("merges") or [],
+        "source": draft.get("source"),
+        "ai_error": draft.get("ai_error"),
+        "raw_text": draft.get("raw_text"),
+        "status": draft.get("status") or "draft",
+        "applied_to_telegram_id": draft.get("applied_to_telegram_id"),
+        "created_session_ids": draft.get("created_session_ids") or [],
+        "created_at": draft.get("created_at"),
+    }
+
+
+def _note_ai_messages(text: str, client_hint: Optional[str]) -> list:
+    user = "Заметка тренера (может содержать несколько тренировок):\n\n" + text
+    if client_hint:
+        user += f"\n\nПодсказка: имя клиента — {client_hint[:120]}"
+    return [
+        {"role": "system", "content": note_import.NOTE_IMPORT_SYSTEM_PROMPT},
+        {"role": "user", "content": user},
+    ]
+
+
+def _note_warnings(workouts: list, source: str, ai_error: Optional[str],
+                   missing_dates: int = 0, merges: Optional[list] = None) -> list:
+    warnings = []
+    if source == "fallback":
+        warnings.append("ИИ недоступен — разбор выполнен по правилам. "
+                        "Проверьте веса, подходы и даты в предпросмотре.")
+    elif source == "mixed":
+        warnings.append("ИИ разобрал не весь текст — часть данных восстановлена "
+                        "детерминированным парсером. Проверьте предпросмотр.")
+    if ai_error and source != "fallback":
+        warnings.append(f"ИИ вернул ошибку: {ai_error[:200]}")
+    if workouts and not any(w.get("client_name") for w in workouts):
+        warnings.append("Имя клиента в заметках не найдено — выберите клиента вручную.")
+    if missing_dates:
+        warnings.append(f"У {missing_dates} тренировк(и) не найдена дата — "
+                        "подставлена дата импорта, поправьте при необходимости.")
+    for merge in merges or []:
+        others = ", ".join(f"«{m}»" for m in merge.get("merged") or [])
+        if others:
+            warnings.append(f"Синонимы склеены: {others} → «{merge.get('name')}» "
+                            "(одно упражнение, история сохранится вместе).")
+    for w in workouts:
+        for e in w.get("exercises") or []:
+            if not e.get("sets_scheme") and not e.get("is_accessory"):
+                warnings.append(f"«{e.get('name')}»: нет распознанных подходов.")
+            if e.get("variation_of"):
+                warnings.append(
+                    f"«{e.get('name')}» — вариация «{e.get('variation_of')}» "
+                    f"({e.get('variation_label') or 'модификатор'}), оставлена отдельным упражнением.")
+            drops = [r for r in (e.get("sets_scheme") or []) if r.get("drop")]
+            if drops:
+                warnings.append(f"«{e.get('name')}»: распознан дроп-сет "
+                                f"({len(drops)} ступень(и) со сбросом веса).")
+    return warnings
+
+
+async def _note_build_session(*, athlete_id: int, coach_id: int, workout: dict,
+                              cat: dict, profile: dict, raw_text: str,
+                              draft_id: str, idx: int) -> tuple:
+    """Одна тренировка из заметки → документ workout_sessions.
+
+    Идёт через те же валидаторы, что и ручная дневниковая запись
+    (`_diary_cards_or_400`), поэтому импорт не может создать документ, который
+    не переживёт чтение историей/статистикой.
+    """
+    # Полный uuid черновика: 8 символов давали теоретическую коллизию
+    # между черновиками, а client_key — единственная защита от дублей.
+    client_key = f"note-{draft_id}-{idx}"[:64]
+    replay = await db.workout_sessions.find_one(
+        {"athlete_telegram_id": athlete_id, "client_key": client_key}, {"_id": 0})
+    if replay:
+        return replay, True
+
+    date_iso = note_import.within_allowed_date(workout.get("date"))
+    ex_items = []
+    for e in (workout.get("exercises") or []):
+        rows = e.get("sets_scheme") or []
+        # Упражнение без подходов, но с комментарием (планка «3 подхода по
+        # 40 секунд»): в схеме нет времени, поэтому сохраняем его как
+        # вспомогательное — иначе `_diary_exercise_card` отклонит тренировку.
+        accessory = bool(e.get("is_accessory")) or (not rows and bool(e.get("notes")))
+        ex_items.append({
+            "name": e.get("name"),
+            "notes": e.get("notes"),
+            "muscle_group": e.get("muscle_group"),
+            "lift_group": e.get("lift_group"),
+            "is_accessory": accessory,
+            "sets_scheme": rows,
+            # Какие написания склеились в это упражнение и к какой базе
+            # относится вариация: история должна объяснять, почему подходов
+            # стало больше, чем строк в заметке.
+            "name_aliases": e.get("name_aliases") or [],
+            "variation_of": e.get("variation_of"),
+            "variation_label": e.get("variation_label"),
+        })
+    cards = _diary_cards_or_400(ex_items, cat, actor="coach")
+    for c in cards:
+        c["filled_by"] = "coach"
+    if not cards:
+        raise HTTPException(status_code=400, detail="В тренировке нет упражнений")
+
+    now = datetime.now(timezone.utc).isoformat()
+    finished_at = f"{date_iso}T12:00:00+00:00"
+    title = (workout.get("title") or "").strip()[:80] or _diary_title_or_default(None, cards)
+    session = {
+        "id": str(uuid.uuid4()),
+        "plan_id": None,
+        "athlete_telegram_id": athlete_id,
+        "coach_telegram_id": coach_id,
+        "mode": "diary",
+        "week_index": None, "day_index": None,
+        "date": date_iso,
+        "title": title,
+        "paused": False,
+        "started_by": "coach",
+        # В заметке нет времени: ставим момент импорта, длительность = 0 («—»),
+        # а finished_at — полдень даты тренировки, чтобы сортировка истории
+        # шла по фактическому дню, а не по дате импорта.
+        "started_at": now,
+        "finished_at": finished_at,
+        "status": "finished",
+        "live_status": "completed",
+        "status_updated_at": now,
+        "rpe": None,
+        "notes": (workout.get("notes") or "")[:2000] or None,
+        "raw_input": (raw_text or "")[:4000] or None,
+        "source_input": "note_import",
+        "exercises": cards,
+        "ai_feedback": None,
+        "client_key": client_key,
+        "import_meta": {
+            "draft_id": draft_id,
+            "coach_telegram_id": coach_id,
+            "imported_at": now,
+            "client_name": workout.get("client_name"),
+            "index": idx,
+        },
+        "version": 0,
+        "last_event_at": now, "created_at": now, "updated_at": now,
+    }
+    diff = _diary_difficulty(session, profile)
+    session["difficulty_score"] = diff["score"]
+    session["difficulty_category"] = diff["category"]
+    session["difficulty_source"] = "heuristic"
+    session["difficulty_ai"] = False
+    session["stats"] = _session_stats(session)
+    try:
+        await db.workout_sessions.insert_one(dict(session))
+    except DuplicateKeyError:
+        replay = await db.workout_sessions.find_one(
+            {"athlete_telegram_id": athlete_id, "client_key": client_key}, {"_id": 0})
+        if replay:
+            return replay, True
+        raise
+    return session, False
+
+
+async def _reserve_client_invite(coach_id: int, target_tgid: int, preset: str,
+                                 permissions: dict, note: Optional[str],
+                                 days: int = 30) -> dict:
+    """Одноразовый именной код, привязанный к placeholder-клиенту."""
+    now = datetime.now(timezone.utc)
+    code = await _unique_invite_code_db()
+    doc = InviteCode(
+        code=code, kind="coach_client", preset=preset,
+        created_by=coach_id, assigned_coach_telegram_id=coach_id,
+        permissions=permissions, max_uses=1,
+        expires_at=(now + timedelta(days=max(1, min(int(days or 30), 365)))).isoformat(),
+        note=(note or None),
+        target_athlete_telegram_id=int(target_tgid),
+    ).model_dump()
+    doc["created_at"] = doc["created_at"].isoformat()
+    doc["updated_at"] = doc["updated_at"].isoformat()
+    await db.invite_codes.insert_one(dict(doc))
+    bot = await _get_bot_username()
+    out = _invite_public(doc)
+    out["deep_link"] = (f"https://t.me/{bot}?startapp=invite_{code.replace('-', '_')}"
+                        if bot else None)
+    out["bot_username"] = bot
+    return out
+
+
+async def _create_coach_client(coach_id: int, payload, current: dict) -> dict:
+    """Создать клиента до его регистрации: placeholder + активная связь + код.
+
+    Клиент ещё не входил в приложение (нет Telegram/email), но тренер уже может
+    заполнять ему тренировки. После регистрации по именному коду placeholder
+    «растворяется» в реальном аккаунте (история/план переезжают, права — из
+    пресета инвайта).
+    """
+    name = (getattr(payload, "first_name", "") or "").strip()[:60]
+    if not name:
+        raise HTTPException(status_code=400, detail="Укажите имя клиента")
+    last_name = (getattr(payload, "last_name", None) or "").strip()[:60] or None
+    phone = (getattr(payload, "phone", None) or "").strip()[:32] or None
+    note = (getattr(payload, "note", None) or "").strip()[:500] or None
+    preset = _note_preset(getattr(payload, "preset", None))
+    now = datetime.now(timezone.utc).isoformat()
+    tgid = await _unique_synth_id()
+    permissions = _invite_preset_permissions(preset, None, "coach_client")
+    doc = {
+        "id": str(uuid.uuid4()), "telegram_id": tgid,
+        "first_name": name, "last_name": last_name,
+        "username": None, "language_code": "ru",
+        "email": None, "password_hash": None, "picture": None,
+        "auth_provider": [], "phase1_migrated": True,
+        "roles": ["athlete"],
+        "active_mode": "athlete",
+        "access_tier": "coach_managed",
+        "permissions": permissions,
+        "permissions_updated_at": now,
+        "coach_telegram_id": coach_id,
+        # Маркеры «карманного» клиента: он ещё не заходил, данные уже есть.
+        "pending_client": True,
+        "created_by_coach": coach_id,
+        "phone": phone, "coach_note": note,
+        "onboarded_at": None,
+        "created_at": now, "updated_at": now,
+    }
+    await db.users.insert_one(dict(doc))
+    new_link = CoachLink(coach_telegram_id=coach_id, athlete_telegram_id=tgid)
+    link_doc = new_link.model_dump()
+    link_doc["created_at"] = link_doc["created_at"].isoformat()
+    link_doc["updated_at"] = link_doc["updated_at"].isoformat()
+    await db.coach_links.insert_one(link_doc)
+    logger.info(f"Coach {coach_id} created pending client {tgid} ({name})")
+
+    invite = None
+    if bool(getattr(payload, "with_invite", True)):
+        invite = await _reserve_client_invite(
+            coach_id, tgid, preset, permissions,
+            note or f"Клиент: {name}",
+            getattr(payload, "expires_days", 30) or 30,
+        )
+    try:
+        await notify_coach_on_new_client(db, coach_id, tgid)
+    except Exception as exc:  # уведомление не должно ломать создание
+        logger.warning(f"notify_coach_on_new_client failed: {exc}")
+    return {"client": _user_brief(doc), "invite": invite}
+
+
+@api_router.post("/coach/{coach_id}/clients")
+async def coach_create_client(coach_id: int, payload: CoachClientCreateReq,
+                              current: dict = Depends(get_current_user)):
+    """Создать подопечного до регистрации (+ именной код доступа)."""
+    _assert_coach_self(current, coach_id)
+    _rate_limit(f"coach-client:{coach_id}", 30, 600,
+                "Слишком много созданий клиентов. Попробуйте позже.")
+    return await _create_coach_client(coach_id, payload, current)
+
+
+@api_router.post("/coach/{coach_id}/notes/parse")
+async def coach_notes_parse(coach_id: int, payload: NoteImportTextReq,
+                            current: dict = Depends(get_current_user)):
+    """ИИ-разбор заметки → черновик тренировок в системном виде.
+
+    Долгий вызов выполняется фоновой задачей (`_ai_start_job`), клиент
+    опрашивает `GET /ai/program/jobs/{job_id}` и читает `template`.
+    """
+    _assert_coach_self(current, coach_id)
+    text = (payload.text or "").strip()
+    if len(text) < 10:
+        raise HTTPException(status_code=400,
+                            detail="Вставьте заметку целиком (минимум 10 символов)")
+    if len(text) > NOTE_IMPORT_MAX_TEXT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Слишком длинная заметка (максимум {NOTE_IMPORT_MAX_TEXT} символов)")
+    _rate_limit(f"coach-notes:{coach_id}", 20, 600,
+                "Слишком много разборов заметок. Попробуйте позже.")
+    _ai_require_enabled()
+    if payload.athlete_telegram_id:
+        await _get_user_or_404(payload.athlete_telegram_id)
+        await _assert_coach_of(coach_id, payload.athlete_telegram_id)
+
+    async def _factory(job_id):
+        await _update_job_progress(job_id, "running",
+                                   progress="Читаем заметку и находим тренировки…", pct=10)
+        ai_error = None
+        ai_workouts = []
+        try:
+            content = await _ai_chat(
+                _note_ai_messages(text, payload.client_name), temperature=0.1)
+            await _update_job_progress(job_id, "running",
+                                       progress="Сверяем подходы и комментарии…", pct=55)
+            ai_workouts = note_import.normalize_ai_note(
+                _extract_json(content), raw_text=text)
+        except HTTPException as exc:
+            ai_error = str(exc.detail)
+            logger.warning(f"notes parse AI failed for coach {coach_id}: {ai_error}")
+        fallback = note_import.fallback_parse_notes(text)
+        if ai_workouts:
+            # Приоритет у ИИ; детерминированный разбор дополняет даты, имена
+            # и комментарии, которые модель могла потерять.
+            workouts = note_import.merge_ai_with_fallback(ai_workouts, fallback)
+            source = "mixed" if ai_error else "ai"
+        else:
+            workouts = fallback
+            source = "fallback"
+
+        missing_dates = sum(1 for w in workouts if not w.get("date"))
+        for w in workouts:
+            # Дата: без даты → дата импорта (с предупреждением в warnings).
+            w["date"] = note_import.within_allowed_date(w.get("date"))
+            for e in w.get("exercises") or []:
+                e["name"] = (e.get("name") or "").strip()[:120]
+            w["exercises"] = [e for e in (w.get("exercises") or []) if e.get("name")]
+        workouts = [w for w in workouts if w.get("exercises")][:30]
+        # Синонимы и вариации: «отведение голени назад в кроссовере» и
+        # «отведение в кроссовере» — одно упражнение, а «… в паузу» остаётся
+        # отдельной вариацией. Склеиваем ПОСЛЕ разбора, чтобы не переписывать
+        # формулировки тренера в самом тексте.
+        workouts, merges = note_import.consolidate_workouts(
+            workouts, await _diary_catalog_list(coach_id))
+        warnings = _note_warnings(workouts, source, ai_error, missing_dates,
+                                  merges=merges)
+        if not workouts:
+            raise HTTPException(
+                status_code=422,
+                detail="Не удалось найти тренировки в тексте. Добавьте упражнения и "
+                       "подходы в формате «вес — 3x10» или «1x15; 2x12».")
+        client_name = (payload.client_name or "").strip()[:120] or next(
+            (w.get("client_name") for w in workouts if w.get("client_name")), None)
+        now = datetime.now(timezone.utc).isoformat()
+        draft = {
+            "id": str(uuid.uuid4()),
+            "coach_telegram_id": coach_id,
+            "athlete_telegram_id": payload.athlete_telegram_id,
+            "client_name": client_name,
+            "raw_text": text,
+            "workouts": workouts,
+            "warnings": warnings,
+            "merges": merges,
+            "source": source,
+            "ai_error": ai_error,
+            "job_id": job_id,
+            "status": "draft",
+            "applied_to_telegram_id": None,
+            "created_session_ids": [],
+            "created_at": now, "updated_at": now,
+        }
+        await db[NOTE_IMPORT_DRAFT_COLLECTION].insert_one(dict(draft))
+        await _update_job_progress(job_id, "running",
+                                   progress="Готово — проверьте предпросмотр", pct=95)
+        return _note_draft_public(draft)
+
+    return await _ai_start_job(current, "notes_import", _factory)
+
+
+@api_router.get("/coach/{coach_id}/notes/drafts/{draft_id}")
+async def coach_notes_draft(coach_id: int, draft_id: str,
+                            current: dict = Depends(get_current_user)):
+    _assert_coach_self(current, coach_id)
+    draft = await db[NOTE_IMPORT_DRAFT_COLLECTION].find_one(
+        {"id": draft_id, "coach_telegram_id": coach_id}, {"_id": 0})
+    if not draft:
+        raise HTTPException(status_code=404, detail="Черновик не найден")
+    return _note_draft_public(draft)
+
+
+@api_router.patch("/coach/{coach_id}/notes/drafts/{draft_id}")
+async def coach_notes_draft_update(coach_id: int, draft_id: str,
+                                   payload: NoteImportDraftUpdate,
+                                   current: dict = Depends(get_current_user)):
+    """Правка предпросмотра до сохранения: даты, названия, упражнения/подходы."""
+    _assert_coach_self(current, coach_id)
+    draft = await db[NOTE_IMPORT_DRAFT_COLLECTION].find_one(
+        {"id": draft_id, "coach_telegram_id": coach_id}, {"_id": 0})
+    if not draft:
+        raise HTTPException(status_code=404, detail="Черновик не найден")
+    if draft.get("status") == "applied":
+        raise HTTPException(status_code=409, detail="Черновик уже сохранён в историю")
+    upd = {"updated_at": datetime.now(timezone.utc).isoformat()}
+    if payload.client_name is not None:
+        upd["client_name"] = (payload.client_name or "").strip()[:120] or None
+    if payload.workouts is not None:
+        raw = [w.model_dump() for w in payload.workouts][:30]
+        workouts = note_import.normalize_ai_note({"workouts": raw}, raw_text=draft.get("raw_text") or "")
+        for w in workouts:
+            w["date"] = note_import.within_allowed_date(w.get("date"))
+        if not workouts:
+            raise HTTPException(status_code=400, detail="Нужна хотя бы одна тренировка с упражнениями")
+        upd["workouts"] = workouts
+        upd["totals"] = _note_totals(workouts)
+    await db[NOTE_IMPORT_DRAFT_COLLECTION].update_one({"id": draft_id}, {"$set": upd})
+    fresh = await db[NOTE_IMPORT_DRAFT_COLLECTION].find_one(
+        {"id": draft_id}, {"_id": 0})
+    return _note_draft_public(fresh)
+
+
+@api_router.post("/coach/{coach_id}/notes/apply")
+async def coach_notes_apply(coach_id: int, payload: NoteImportApplyReq,
+                            current: dict = Depends(get_current_user)):
+    """Сохранить разобранную заметку в историю: существующий клиент или новый."""
+    _assert_coach_self(current, coach_id)
+    _rate_limit(f"coach-notes-apply:{coach_id}", 60, 600,
+                "Слишком много импортов. Попробуйте позже.")
+    draft = await db[NOTE_IMPORT_DRAFT_COLLECTION].find_one(
+        {"id": payload.draft_id, "coach_telegram_id": coach_id}, {"_id": 0})
+    if not draft:
+        raise HTTPException(status_code=404, detail="Черновик не найден")
+    workouts = draft.get("workouts") or []
+    if not workouts:
+        raise HTTPException(status_code=400, detail="В черновике нет тренировок")
+    target = payload.target
+    # Черновик уже сохранён: повтор того же запроса — идемпотентный ответ
+    # (ретрай после обрыва сети), попытка применить его к ДРУГОМУ клиенту —
+    # запрет, иначе история дублировалась бы между клиентами.
+    if draft.get("status") == "applied":
+        applied_to = draft.get("applied_to_telegram_id")
+        is_new_target = (target.type or "").strip().lower() == "new"
+        if not is_new_target and target.athlete_telegram_id and target.athlete_telegram_id != applied_to:
+            raise HTTPException(status_code=409, detail="Черновик уже сохранён в историю")
+        if applied_to:
+            return {
+                "ok": True, "idempotent": True,
+                "athlete": _user_brief(await _get_user_or_404(applied_to)),
+                "sessions": [{"session_id": sid, "replayed": True}
+                             for sid in draft.get("created_session_ids") or []],
+                "invite": None, "client_created": False,
+            }
+        raise HTTPException(status_code=409, detail="Черновик уже сохранён в историю")
+    invite = None
+    if (target.type or "existing").strip().lower() == "new":
+        created = await _create_coach_client(
+            coach_id,
+            CoachClientCreateReq(
+                first_name=(target.first_name or draft.get("client_name") or "").strip(),
+                last_name=target.last_name,
+                phone=target.phone,
+                note=target.note or f"Импорт истории из заметок ({len(workouts)} тренировок)",
+                preset=_note_preset(target.preset),
+                with_invite=bool(target.with_invite),
+            ),
+            current,
+        )
+        athlete = created["client"]
+        athlete_id = athlete["telegram_id"]
+        invite = created["invite"]
+    else:
+        athlete_id = target.athlete_telegram_id or draft.get("athlete_telegram_id")
+        if not athlete_id:
+            raise HTTPException(status_code=400, detail="Выберите клиента")
+        await _get_user_or_404(athlete_id)
+        await _assert_coach_of(coach_id, athlete_id)
+
+    cat = await _diary_catalog(athlete_id)
+    profile = await _diary_profile_get(athlete_id)
+    created_sessions = []
+    for idx, workout in enumerate(workouts):
+        session, replayed = await _note_build_session(
+            athlete_id=athlete_id, coach_id=coach_id, workout=workout,
+            cat=cat, profile=profile, raw_text=draft.get("raw_text") or "",
+            draft_id=draft["id"], idx=idx)
+        created_sessions.append({
+            "session_id": session["id"], "date": session.get("date"),
+            "title": session.get("title"), "replayed": replayed,
+            "sets": _session_stats(session).get("sets_done"),
+            "tonnage": _session_stats(session).get("tonnage"),
+        })
+    await _update_avg_difficulty(athlete_id)
+    now = datetime.now(timezone.utc).isoformat()
+    await db[NOTE_IMPORT_DRAFT_COLLECTION].update_one(
+        {"id": draft["id"]},
+        {"$set": {"status": "applied", "applied_to_telegram_id": athlete_id,
+                  "created_session_ids": [s["session_id"] for s in created_sessions],
+                  "updated_at": now}})
+    athlete_doc = await _get_user_or_404(athlete_id)
+    logger.info(f"Notes import applied: coach={coach_id} athlete={athlete_id} "
+                f"sessions={len(created_sessions)}")
+    return {
+        "ok": True,
+        "athlete": _user_brief(athlete_doc),
+        "sessions": created_sessions,
+        "invite": invite,
+        "client_created": invite is not None,
+    }
+
+
 
 # Include the router in the main app
+api_router.include_router(codex_web.router)  # /api/gpt/* — веб-интерфейс Codex
 app.include_router(api_router)
+
+
+@app.get("/health")
+async def health_check():
+    """Здоровье сервиса и его интеграций.
+
+    Зачем: раньше `/health` не существовало, а nginx на проде отдаёт на
+    несуществующие пути `index.html` со статусом 200, поэтому «сайт отвечает»
+    ничего не говорило о состоянии бэкенда. Хуже — пустой `TELEGRAM_BOT_TOKEN`
+    не проявлялся никак: отправки молча возвращали False, и никто не замечал,
+    что уведомления не уходят месяцами.
+
+    Специально НЕ ходит в Telegram по сети (иначе health начнёт зависеть от
+    внешнего сервиса и таймаутов): только проверяет, что токен задан, и
+    показывает счётчики отправок из `notification_log`.
+    """
+    import telegram_bot as _tb
+
+    telegram_configured = bool(_tb.TELEGRAM_BOT_TOKEN)
+    try:
+        await db.command("ping")
+        mongo_ok = True
+    except Exception as e:  # pragma: no cover - зависит от внешней среды
+        logger.warning(f"health: mongo ping failed: {e}")
+        mongo_ok = False
+
+    # Счётчики доставки: если в базе есть провалы, это видно здесь.
+    sent_ok = sent_failed = 0
+    try:
+        sent_ok = await db.notification_log.count_documents({"status": "sent"})
+        sent_failed = await db.notification_log.count_documents({"status": "failed"})
+    except Exception:
+        pass
+
+    degraded = []
+    if not mongo_ok:
+        degraded.append("mongo")
+    if not telegram_configured:
+        # Это не «предупреждение», а реальная деградация: без токена не уходит
+        # ни одно уведомление. Именно поэтому статус понижается.
+        degraded.append("telegram")
+
+    # Состояние приёма сообщений: бот может быть «настроен», но не отвечать,
+    # если polling упал. Это важнее, чем просто наличие токена.
+    bot_task = getattr(app.state, "bot_task", None)
+    bot_polling_alive = bool(bot_task and not bot_task.done())
+
+    # Сколько пользователей реально нажали «Запустить» у бота. Пока счётчик 0,
+    # доставка невозможна в принципе (Telegram: «chat not found»), и это
+    # единственная причина, которую владелец может устранить сам — нажать
+    # Start в боте. Без этого показателя причина «тишины» остаётся загадкой.
+    chats_started = 0
+    try:
+        chats_started = await db.users.count_documents(
+            {"telegram_chat_started_at": {"$exists": True, "$ne": None}})
+    except Exception:
+        pass
+
+    if telegram_configured and not bot_polling_alive:
+        degraded.append("telegram_polling")
+
+    return {
+        "status": "ok" if not degraded else "degraded",
+        "degraded": degraded,
+        "checks": {
+            "mongo": mongo_ok,
+            "telegram_configured": telegram_configured,
+            "telegram_polling": bot_polling_alive,
+            "telegram_chats_started": chats_started,
+        },
+        "notifications": {"sent": sent_ok, "failed": sent_failed},
+        "hint": (
+            None if chats_started
+            else "Ни один пользователь ещё не нажал «Запустить» у бота: "
+                 "уведомления доставляться не будут, пока это не сделано."
+        ),
+        "time": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 # ===========================================================================
@@ -8381,6 +12937,22 @@ logger = logging.getLogger(__name__)
 @app.on_event("startup")
 async def startup_seed():
     """Идемпотентно создаёт индексы и встроенные данные (упражнения + шаблоны программ)."""
+    # Диагностика интеграций на старте. Пустой токен бота раньше не проявлялся
+    # никак: отправки молча возвращали False, и месяцами никто не замечал, что
+    # уведомления не доставляются. Теперь это видно в логе сразу после рестарта.
+    try:
+        import telegram_bot as _tb
+        if not _tb.TELEGRAM_BOT_TOKEN:
+            logger.warning(
+                "=" * 70 + "\n"
+                "TELEGRAM_BOT_TOKEN НЕ ЗАДАН. Уведомления в Telegram НЕ ОТПРАВЛЯЮТСЯ.\n"
+                "Задайте токен в backend/.env.local (не коммитится) или в \n"
+                "EnvironmentFile systemd-юнита. Проверка: GET /health → \n"
+                "checks.telegram_configured = false.\n" + "=" * 70)
+        else:
+            logger.info("Telegram bot token: задан, уведомления включены")
+    except Exception as e:
+        logger.warning(f"telegram token check failed: {e}")
     try:
         await ensure_indexes(db)
     except Exception as e:
@@ -8394,6 +12966,14 @@ async def startup_seed():
         logger.info(f"Seed builtins complete: {res}")
     except Exception as e:
         logger.warning(f"seed_builtins failed: {e}")
+    # ИИ-Оракул: дескрипторы ответов должны переживать рестарт (TTL 7 дней),
+    # а история чатов — быстро сортироваться по свежести.
+    try:
+        await db.oracle_answers.create_index("expires_at", expireAfterSeconds=0)
+        await db.oracle_threads.create_index([("telegram_id", 1), ("updated_at", -1)])
+        await db.oracle_threads.create_index([("id", 1), ("telegram_id", 1)])
+    except Exception as e:
+        logger.warning(f"oracle indexes failed: {e}")
     # Фаза 1 — grandfathering legacy-пользователей (доступ без повторного инвайта).
     try:
         await ensure_phase1_backfill(db)
@@ -8422,10 +13002,44 @@ async def startup_seed():
     except Exception as e:
         logger.error(f"Failed to start notification scheduler: {e}")
 
+    # Приём сообщений Telegram. Без этого бот умел только отправлять, а
+    # Telegram запрещает боту писать первым: пока пользователь не нажал
+    # «Запустить», sendMessage отдаёт «chat not found» — то есть ни одно
+    # уведомление не доходило. Здесь регистрируем команды, кнопку Mini App
+    # и запускаем long polling в фоне.
+    try:
+        import bot_handlers as _bh
+        if _bh.TOKEN:
+            await _bh.setup_bot()
+            _bot_stop = asyncio.Event()
+            app.state.bot_stop = _bot_stop
+            app.state.bot_task = asyncio.create_task(_bh.polling_loop(_bot_stop))
+            logger.info("Telegram bot polling started")
+        else:
+            logger.warning(
+                "Telegram bot ОТКЛЮЧЁН: TELEGRAM_BOT_TOKEN не задан. "
+                "Уведомления доставляться не будут. "
+                "Задайте токен в backend/.env.local и перезапустите сервис.")
+    except Exception as e:
+        logger.error(f"Failed to start telegram bot: {e}")
+
 
 @app.on_event("shutdown")
 async def shutdown_services():
     """Graceful shutdown всех сервисов"""
+    try:
+        _stop = getattr(app.state, "bot_stop", None)
+        _task = getattr(app.state, "bot_task", None)
+        if _stop:
+            _stop.set()
+        if _task:
+            try:
+                await asyncio.wait_for(_task, timeout=5)
+            except asyncio.TimeoutError:
+                _task.cancel()
+        logger.info("Telegram bot stopped")
+    except Exception as e:
+        logger.error(f"Error stopping telegram bot: {e}")
     try:
         stop_scheduler()
         logger.info("Notification scheduler stopped")

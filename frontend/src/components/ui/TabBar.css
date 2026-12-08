@@ -1,0 +1,590 @@
+/* ==========================================================================
+   TabBar — нижняя навигация TrainWithBrain
+
+   Тёмная поверхность как у карточек, брендовый оранжевый акцент,
+   активная капсула и приподнятая центральная кнопка «Тренировка».
+
+   Геометрия: fixed + left/right + margin auto (НЕ top:0 и НЕ margin:auto
+   по вертикали — из-за этого панель раньше «уезжала» в центр длинных страниц).
+
+   Динамика. Панель — плавающая и не должна спорить с контентом:
+     • высота и отступ снизу считаются от реальных размеров панели, а не от
+       магических 96px — их публикует NavChromeContext в --twb-nav-*;
+     • на узких экранах подпись уходит, остаётся иконка (иначе пять пунктов
+       на 320px превращаются в кашу из обрезанных слов);
+     • на больших экранах панель обжимает содержимое и центрируется по
+       колонке контента;
+     • скрытие — это translate3d + opacity: ноль работы в главном потоке;
+     • при включённом «уменьшении движения» панель не уезжает, а гаснет.
+
+   Два набора токенов — специально раздельные, иначе получился бы цикл:
+
+     --twb-nav-size / --twb-nav-inset
+         собственная геометрия панели: высота поверхности и отступ от низа
+         экрана. Задаётся ЗДЕСЬ, медиазапросами ниже.
+
+     --twb-nav-h / --twb-nav-gap / --twb-nav-space / --twb-nav-safe
+         то, что NavChromeContext измеряет и публикует на <html> для экранов.
+         Панель от них НЕ зависит: иначе она мерила бы саму себя.
+
+   У публикуемых токенов есть фолбэки — если панель отрисована вне
+   провайдера, она всё равно встанет на разумное место.
+   ========================================================================== */
+
+:root {
+  /* --- собственная геометрия панели --- */
+  --twb-nav-size: 64px;
+  --twb-nav-inset: 16px;
+  /* --- публикуемые токены (фолбэки до первого измерения) ---
+     --twb-nav-space включает safe-area, как и его живое значение: панель
+     стоит на inset + safe-area, и провайдер считает запас от фактического
+     положения панели. Поэтому страницы НЕ прибавляют --twb-nav-safe. */
+  --twb-nav-h: 64px;
+  --twb-nav-gap: 16px;
+  --twb-nav-space: calc(86px + env(safe-area-inset-bottom, 0px));
+  --twb-nav-safe: env(safe-area-inset-bottom, 0px);
+  --twb-accent: #ff8a24;
+  --twb-accent-2: #ff6b00;
+  --twb-accent-warm: #ffd24a;
+  --twb-nav-surface: #2a2a30;
+  --twb-nav-line: rgba(255, 255, 255, 0.1);
+  --twb-nav-muted: rgba(255, 255, 255, 0.56);
+  /* Длительность уезда панели. */
+  --twb-nav-dur: 260ms;
+  --twb-nav-ease: cubic-bezier(0.32, 0.9, 0.26, 1);
+  /* Сжатие панели до кнопки. Кривая — та же «пружина без перелёта», что у
+     системных шитов iOS: быстрый старт и мягкая остановка. Длительность
+     чуть больше уезда: морф читается как смена формы, а не как рывок. */
+  --twb-morph-dur: 420ms;
+  --twb-morph-ease: cubic-bezier(0.32, 0.72, 0, 1);
+  /* Размер свёрнутой кнопки. Должен вмещать жёлтый круг 46px (см.
+     .twb-tab-primary .twb-tab-ico) и выглядеть как панель, обнявшая кнопку. */
+  --twb-nav-compact: 58px;
+}
+
+/* ---------- контейнер ---------- */
+.twb-tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  bottom: calc(var(--twb-nav-inset) + var(--twb-nav-safe, env(safe-area-inset-bottom, 0px)));
+  /* Панель сидит ниже модалок приложения (у них 1000–1200): она и так
+     уезжает, когда оверлей открыт, но даже в переходный кадр не должна
+     перекрывать диалог. Уведомления и индикатор фоновых задач — выше. */
+  z-index: 900;
+  width: min(100% - 24px, 430px);
+  /* Высота задана явно: без неё она определялась бы содержимым и не смогла
+     бы анимироваться при сжатии до кнопки. */
+  height: calc(var(--twb-nav-size) + 2px);
+  border-radius: 22px;
+  background: var(--twb-nav-surface);
+  border: 1px solid var(--twb-nav-line);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.07) inset,
+    0 16px 34px -12px rgba(0, 0, 0, 0.8),
+    0 3px 10px rgba(0, 0, 0, 0.4);
+  /* панель не должна просвечивать: под ней бывает текст карточек */
+  overflow: visible;
+  transform: translate3d(0, 0, 0);
+  -webkit-tap-highlight-color: transparent;
+  /* Уезд и возврат — только transform/opacity.
+     Сжатие до кнопки (data-compact) — это настоящее изменение размера:
+     трансформом его не сделать, он исказил бы иконку и подписи. Поэтому
+     ширина, высота и радиус идут отдельными переходами с более «пружинной»
+     кривой — как сворачивание вкладок на iOS. */
+  transition:
+    transform var(--twb-nav-dur) var(--twb-nav-ease),
+    opacity calc(var(--twb-nav-dur) - 60ms) var(--twb-nav-ease),
+    width var(--twb-morph-dur) var(--twb-morph-ease),
+    height var(--twb-morph-dur) var(--twb-morph-ease),
+    border-radius var(--twb-morph-dur) var(--twb-morph-ease);
+  will-change: transform;
+}
+
+/* Панель уехала: оверлей, клавиатура или скролл вниз. Смещение — на полную
+   высоту панели плюс её отступ, чтобы она ушла за край экрана целиком,
+   вместе с тенью. */
+.twb-tabbar[data-collapsed="on"] {
+  transform: translate3d(0, calc(100% + var(--twb-nav-inset) + 24px), 0);
+  opacity: 0;
+  pointer-events: none;
+  /* Пока панель не видна, ResizeObserver не нужен, а тень на краю экрана
+     даёт полосу прокрутки в некоторых движках — гасим её. */
+  box-shadow: none;
+}
+
+.twb-tabbar-inner {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  height: var(--twb-nav-size);
+  padding: 6px;
+  box-sizing: border-box;
+  border-radius: inherit;
+  overflow: hidden;
+}
+
+/* ---------- активная капсула ---------- */
+.twb-tabbar-pill {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 0;
+  z-index: 0;
+  border-radius: 16px;
+  pointer-events: none;
+  opacity: 0;
+  /* только transform: кадры считает композитор */
+  transition:
+    transform 0.42s cubic-bezier(0.32, 0.9, 0.26, 1),
+    width 0.42s cubic-bezier(0.32, 0.9, 0.26, 1),
+    opacity 0.2s ease;
+  will-change: transform, width;
+}
+
+.twb-tabbar-pill[data-visible="on"] {
+  opacity: 1;
+}
+
+.twb-tabbar-pill-fill {
+  position: absolute;
+  inset: 0;
+  display: block;
+  border-radius: inherit;
+  background:
+    radial-gradient(120% 130% at 50% 0%, rgba(255, 138, 36, 0.22), rgba(255, 138, 36, 0) 70%),
+    rgba(255, 138, 36, 0.13);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 138, 36, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  /* короткое «дыхание» на смену раздела */
+  animation: twbPillBreathe 0.42s ease-out;
+}
+
+@keyframes twbPillBreathe {
+  0% {
+    transform: scaleX(0.86);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+/* ---------- пункт ---------- */
+.twb-tab {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border-radius: 16px;
+  color: var(--twb-nav-muted);
+  text-decoration: none;
+  cursor: pointer;
+  /* opacity/flex участвуют в морфе: пункты гаснут и уступают место кнопке. */
+  transition:
+    color 0.18s ease,
+    transform 0.18s ease,
+    opacity 0.24s ease,
+    flex-basis 0.42s var(--twb-morph-ease);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.twb-tab:active {
+  transform: scale(0.94);
+}
+
+.twb-tab[aria-current="page"] {
+  color: #fff;
+}
+
+.twb-tab-ico {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  transition: transform 0.24s cubic-bezier(0.3, 1.4, 0.5, 1), color 0.18s ease;
+}
+
+.twb-tab[aria-current="page"] .twb-tab-ico {
+  color: var(--twb-accent);
+  transform: translateY(-1px);
+}
+
+.twb-tab-label {
+  font-family: "Plus Jakarta Sans", sans-serif;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.1px;
+  line-height: 1.1;
+  white-space: nowrap;
+  opacity: 0.9;
+  /* Подпись не должна диктовать ширину пункта: на узких экранах она
+     обрезается многоточием, а не растягивает панель. */
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.twb-tab[aria-current="page"] .twb-tab-label {
+  color: var(--twb-accent-warm);
+  opacity: 1;
+}
+
+/* ---------- центральная кнопка «Тренировка» ---------- */
+.twb-tab-primary {
+  flex: 1 1 0;
+  min-width: 0;
+  color: #1a1206;
+}
+
+.twb-tab-primary .twb-tab-ico {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  color: #1a1206;
+  background: linear-gradient(-20deg, var(--twb-accent), var(--twb-accent-warm));
+  box-shadow:
+    0 0 0 4px var(--twb-nav-surface),
+    0 6px 16px -4px rgba(255, 107, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  transform: none;
+  /* приподнята над панелью: тёмное кольцо отделяет её от поверхности */
+  margin-top: -18px;
+  transition: transform 0.2s cubic-bezier(0.3, 1.4, 0.5, 1), box-shadow 0.2s ease;
+}
+
+.twb-tab-primary:active .twb-tab-ico {
+  transform: scale(0.94);
+  box-shadow:
+    0 0 0 4px var(--twb-nav-surface),
+    0 3px 10px -4px rgba(255, 107, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+
+/* ==========================================================================
+   Сжатие панели до одной кнопки и кнопки режимов
+   ========================================================================== */
+
+/* Свёрнутое состояние: панель становится кругом по размеру центральной
+   кнопки. Вкладки не исчезают из DOM — они гаснут, иначе высота панели
+   скачком менялась бы вместе с содержимым и морф шёл рывком. */
+.twb-tabbar[data-compact="on"] {
+  width: var(--twb-nav-compact);
+  height: var(--twb-nav-compact);
+  border-radius: 50%;
+}
+
+/* Внутри круга нужен один центр: снимаем padding и прячем капсулу.
+   overflow НЕ скрываем: свечение жёлтой кнопки выходит за её круг, и обрезка
+   давала бы «недорисованное» кольцо с одной стороны. */
+.twb-tabbar[data-compact="on"] .twb-tabbar-inner {
+  padding: 0;
+  height: 100%;
+  border-radius: inherit;
+}
+
+.twb-tabbar[data-compact="on"] .twb-tabbar-pill {
+  opacity: 0;
+}
+
+/* Вкладки-разделы гаснут и слегка сжимаются: сначала по прозрачности, потом
+   по размеру — так они «втягиваются» в кнопку, а не пропадают мгновенно.
+   Ширину обнуляем: иначе четыре невидимых пункта продолжали бы делить место
+   с центральной кнопкой и выдавливали её из круга. */
+.twb-tabbar[data-compact="on"] .twb-tab:not(.twb-tab-primary) {
+  flex: 0 0 0;
+  width: 0;
+  opacity: 0;
+  transform: scale(0.6);
+  pointer-events: none;
+}
+
+/* Центральная кнопка становится единственным содержимым круга. */
+.twb-tabbar[data-compact="on"] .twb-tab-primary {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+}
+
+/* Кольцо и подъём нужны только развёрнутой панели: в свёрнутой сама панель и
+   есть «подложка», а тёмное кольцо вокруг жёлтого круга выглядело бы как
+   вторая рамка. */
+.twb-tabbar[data-compact="on"] .twb-tab-primary .twb-tab-ico {
+  margin-top: 0;
+  box-shadow:
+    0 6px 16px -4px rgba(255, 107, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+/* ---------- кнопки режимов ---------- */
+/* Живут НАД панелью и выезжают из-под неё: так они связаны с кнопкой-гирей
+   и не спорят за место с вкладками. */
+.twb-nav-modes {
+  position: absolute;
+  left: 50%;
+  /* Центральная кнопка приподнята над панелью на 18px (margin-top иконки),
+     поэтому отступ считаем не от края панели, а от её выступа: иначе кнопки
+     режимов ложились бы прямо на жёлтый круг и их свечения сливались.
+     30px = 18px выступа + 12px просвета. */
+  bottom: calc(100% + 30px);
+  display: flex;
+  gap: 12px;
+  /* Смещение по X — постоянное, анимации подлежит только Y/масштаб. */
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+/* В свёрнутом виде выступа нет — панель сама стала кнопкой, и лишние 18px
+   висели бы дырой. */
+.twb-tabbar[data-compact="on"] .twb-nav-modes {
+  bottom: calc(100% + 12px);
+}
+
+.twb-mode {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: #1a1206;
+  cursor: pointer;
+  background: linear-gradient(-20deg, var(--twb-accent), var(--twb-accent-warm));
+  box-shadow:
+    0 8px 20px -6px rgba(255, 107, 0, 0.65),
+    0 2px 6px rgba(0, 0, 0, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  /* Закрытое состояние: кнопки «спрятаны» в кнопке-гире. */
+  opacity: 0;
+  transform: translateY(14px) scale(0.5);
+  transition:
+    opacity 180ms ease,
+    transform 300ms var(--twb-morph-ease);
+  transition-delay: calc(var(--twb-mode-i, 0) * 45ms);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.twb-mode:active {
+  transform: scale(0.92);
+}
+
+.twb-tabbar[data-modes="on"] .twb-nav-modes {
+  pointer-events: auto;
+}
+
+.twb-tabbar[data-modes="on"] .twb-mode {
+  opacity: 1;
+  transform: none;
+}
+
+/* При включённом «уменьшении движения» морф оставляем (без него панель
+   просто исчезает), но делаем его мгновенным и убираем выезд кнопок. */
+@media (prefers-reduced-motion: reduce) {
+  .twb-mode {
+    transition-duration: 0.01ms;
+    transition-delay: 0ms;
+  }
+}
+
+/* ==========================================================================
+   Адаптив
+   ========================================================================== */
+
+/* ---------- средние телефоны и планшеты в портрете ----------
+   Пять пунктов с подписями помещаются только начиная примерно с 380px:
+   ниже подпись съедает ширину иконки и текст обрезается. */
+@media (max-width: 379px) {
+  :root {
+    --twb-nav-size: 58px;
+  }
+  .twb-tabbar {
+    width: min(100% - 16px, 430px);
+    border-radius: 20px;
+  }
+  .twb-tabbar-inner {
+    height: var(--twb-nav-size);
+    padding: 6px 4px;
+  }
+  .twb-tab-label {
+    font-size: 9px;
+    letter-spacing: 0;
+  }
+  .twb-tab-primary .twb-tab-ico {
+    width: 42px;
+    height: 42px;
+    margin-top: -15px;
+  }
+  .twb-tab-ico {
+    width: 22px;
+    height: 22px;
+  }
+}
+
+/* Совсем узкие экраны (<300px — это уже часы и «раскладушки»): подписи не
+   помещаются ни в каком размере — оставляем только иконки, но сохраняем
+   доступные имена через aria-label. 320px (iPhone SE) сюда НЕ попадает:
+   при 9px подпись «ИИ-Оракул» укладывается в 59px и читается. */
+@media (max-width: 299px) {
+  :root {
+    --twb-nav-size: 52px;
+  }
+  .twb-tab {
+    flex-direction: row;
+    gap: 0;
+  }
+  .twb-tab-label {
+    /* Текст остаётся в разметке для скринридеров, но не занимает место. */
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    font-size: 0;
+    opacity: 0;
+  }
+  .twb-tab-primary .twb-tab-ico {
+    width: 40px;
+    height: 40px;
+    margin-top: -12px;
+  }
+}
+
+/* ---------- десктоп и планшеты в альбоме ---------- */
+@media (min-width: 768px) {
+  :root {
+    --twb-nav-size: 62px;
+    --twb-nav-inset: 26px;
+  }
+  .twb-tabbar {
+    /* width:auto при left/right:0 растягивает панель на весь экран —
+       на десктопе она должна обжимать содержимое */
+    width: max-content;
+    /* Панель центрируется по колонке контента приложения (у страниц
+       max-width 600–1120px), а не по краю окна. */
+    max-width: min(100% - 32px, 560px);
+  }
+  .twb-tabbar-inner {
+    height: var(--twb-nav-size);
+    padding: 6px;
+  }
+  .twb-tab {
+    flex: 0 0 auto;
+    flex-direction: row;
+    gap: 7px;
+    padding: 0 12px;
+    border-radius: 16px;
+  }
+  .twb-tab-primary {
+    padding: 0 12px;
+  }
+  .twb-tab-primary .twb-tab-ico {
+    margin-top: -14px;
+    width: 40px;
+    height: 40px;
+  }
+  .twb-tab-label {
+    font-size: 12px;
+  }
+}
+
+/* Широкая колонка: панель не растягивается, но и не «липнет» к левому
+   краю — остаётся центрированной по окну, как и остальной контент. */
+@media (min-width: 1200px) {
+  .twb-tabbar {
+    max-width: 620px;
+  }
+  .twb-tab {
+    padding: 0 16px;
+  }
+}
+
+/* ---------- низкий экран в альбоме (телефон на боку) ----------
+   По вертикали остаётся ~360px: панель 60px съедает заметную часть.
+   Сжимаем её до одной полосы иконок. */
+@media (max-height: 430px) and (orientation: landscape) {
+  :root {
+    --twb-nav-size: 46px;
+    --twb-nav-inset: 8px;
+  }
+  .twb-tabbar {
+    width: max-content;
+    max-width: calc(100% - 24px);
+    border-radius: 18px;
+  }
+  .twb-tabbar-inner {
+    height: var(--twb-nav-size);
+    padding: 4px 6px;
+  }
+  .twb-tab {
+    flex: 0 0 auto;
+    flex-direction: row;
+    gap: 6px;
+    padding: 0 10px;
+    border-radius: 14px;
+  }
+  .twb-tab-label {
+    font-size: 11px;
+  }
+  .twb-tab-primary .twb-tab-ico {
+    width: 34px;
+    height: 34px;
+    margin-top: -8px;
+  }
+  .twb-tab-ico {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+/* ---------- клавиатура открыта ----------
+   Даже если провайдер ещё не успел пересчитать состояние, панель в этот
+   момент не должна висеть над полем ввода. */
+.twb-tabbar[data-keyboard="on"] {
+  transform: translate3d(0, calc(100% + var(--twb-nav-inset) + 24px), 0);
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ---------- доступность ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .twb-tabbar {
+    /* Уезд оставляем (без него панель перекрывает модалки), но делаем
+       мгновенным: движение — единственное, что раздражает при этой
+       настройке. */
+    transition-duration: 0.01ms !important;
+  }
+  .twb-tabbar-pill,
+  .twb-tabbar-pill-fill,
+  .twb-tab-ico,
+  .twb-tab {
+    transition-duration: 0.01ms !important;
+    animation: none !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .twb-tabbar {
+    border-color: rgba(255, 255, 255, 0.22);
+  }
+  .twb-tab {
+    color: rgba(255, 255, 255, 0.82);
+  }
+}
+
+/* ---------- печать ----------
+   На бумаге плавающая панель — мусор поверх документа. */
+@media print {
+  .twb-tabbar {
+    display: none !important;
+  }
+}

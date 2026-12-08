@@ -4,7 +4,9 @@
   min-height: 100dvh;
   background: #1c1c1c;
   color: #fff;
-  padding: 0 20px 60px;
+  /* Было 60px — конструктор объявляет режим HIDDEN (липкая панель
+     сохранения), поэтому токен равен нулю и остаётся только «воздух». */
+  padding: 0 20px calc(var(--twb-nav-space, 86px) + 8px);
   max-width: 600px;
   margin: 0 auto;
   animation: twb-fade-in 0.35s ease both;

@@ -55,21 +55,22 @@ body {
 
 /* Auth splash while the session is being resolved */
 .app-splash {
+  /* прелоадер занимает весь экран: канвас — absolute inset:0 */
+  position: relative;
+  display: block;
   min-height: 100vh;
   min-height: 100dvh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   background: #1c1c1c;
+  padding: 0;
 }
-.app-splash-logo {
-  width: 120px;
-  height: auto;
-  animation: twb-splash-pulse 1.4s ease-in-out infinite;
-}
-@keyframes twb-splash-pulse {
-  0%, 100% { opacity: 0.45; }
-  50% { opacity: 1; }
+
+/* Прелоадер-«стекло»: канвас на весь экран, логотип по центру.
+   Тайл ограничен 256px, поэтому на десктопе эффект остаётся аккуратным. */
+.app-splash-reveal {
+  width: 100%;
+  height: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
 }
 
 /* Лёгкий фолбэк для догружаемого чанка маршрута: спиннер по центру,

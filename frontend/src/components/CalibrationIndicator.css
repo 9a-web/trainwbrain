@@ -1,0 +1,40 @@
+/* ===== CalibrationIndicator — бейдж калибровки в карточке упражнения ===== */
+
+.cal-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  background: rgba(89, 224, 138, 0.1);
+  border: 1px solid rgba(89, 224, 138, 0.25);
+  border-radius: 20px;
+  color: #59E08A;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.15s;
+  white-space: nowrap;
+}
+
+.cal-indicator:hover {
+  background: rgba(89, 224, 138, 0.18);
+}
+
+.cal-indicator.outdated {
+  background: rgba(255, 210, 46, 0.08);
+  border-color: rgba(255, 210, 46, 0.2);
+  color: #FFD24A;
+}
+
+.cal-indicator.outdated:hover {
+  background: rgba(255, 210, 46, 0.15);
+}
+
+.cal-indicator-fresh {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  opacity: 0.75;
+}

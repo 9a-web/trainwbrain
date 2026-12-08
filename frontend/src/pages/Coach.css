@@ -3,7 +3,10 @@
   min-height: 100vh;
   background: #1C1C1C;
   color: #fff;
-  padding: 40px 20px 60px;
+  /* 60px были «на глаз»: панель навигации вместе с отступом занимает
+     больше, и последние карточки подопечных уходили под неё. Токен живой,
+     на иммерсивных экранах (живая тренировка) он сам равен нулю. */
+  padding: 40px 20px calc(var(--twb-nav-space, 86px) + 8px);
   max-width: 720px;
   margin: 0 auto;
 }
@@ -180,6 +183,37 @@
 .client-meta { font-size: 12px; color: rgba(255, 255, 255, 0.4); margin-top: 4px; }
 .client-chevron { color: rgba(255, 255, 255, 0.3); flex-shrink: 0; }
 
+/* Отвязка клиента: тихая кнопка, чтобы не конкурировать с переходом в карточку.
+   Появляется на hover и всегда доступна с клавиатуры (focus-visible). */
+.client-unlink {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-right: 2px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.32);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+  opacity: 0;
+}
+.client-card:hover .client-unlink,
+.client-card:focus-within .client-unlink { opacity: 1; }
+.client-unlink:hover,
+.client-unlink:focus-visible {
+  background: rgba(255, 90, 90, 0.16);
+  color: #ff7b7b;
+  outline: none;
+}
+/* На тач-устройствах hover нет — кнопка должна быть видна всегда. */
+@media (hover: none) {
+  .client-unlink { opacity: 1; }
+}
+
 .vis-badge {
   font-size: 11px;
   font-weight: 600;
@@ -260,6 +294,14 @@
   gap: 12px;
   margin-bottom: 16px;
 }
+.coach-noplan-sub {
+  margin: -4px 0 0;
+  max-width: 420px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.5);
+}
+.coach-noplan .coach-primary-btn { width: 100%; max-width: 340px; margin: 0; }
 .coach-block {
   background: #2a2a2a;
   border-radius: 16px;
@@ -625,3 +667,47 @@
   border: 1px solid rgba(107, 114, 128, 0.3);
 }
 
+.status-badge.status-pending {
+  background: linear-gradient(135deg, rgba(255, 107, 0, 0.14) 0%, rgba(255, 150, 60, 0.14) 100%);
+  color: #ff6b00;
+  border: 1px solid rgba(255, 107, 0, 0.3);
+  white-space: nowrap;
+}
+
+/* Переход к импорту истории из заметок.
+   NB: цвета задаются явно — переменных --card-bg/--text в теме нет,
+   а --border хранит HSL-триплет и как цвет не работает (правило с ним
+   браузер просто отбрасывает). Раньше кнопка выходила белой на тёмной
+   странице и выбивалась из кабинета тренера. */
+.coach-notes-entry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% - 32px);
+  margin: 12px 16px 4px;
+  padding: 14px 16px;
+  background: #2a2a2a;
+  border: 1px solid rgba(255, 138, 36, 0.3);
+  border-radius: 14px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #fff;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s, transform 0.12s;
+}
+.coach-notes-entry span {
+  flex: 1;
+}
+.coach-notes-entry > svg:first-child {
+  flex: 0 0 auto;
+  color: #FF8A24;
+}
+.coach-notes-entry > svg:last-child {
+  flex: 0 0 auto;
+  color: rgba(255, 255, 255, 0.3);
+}
+.coach-notes-entry:active {
+  transform: scale(0.99);
+  background: #333;
+}

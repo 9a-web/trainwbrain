@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity } from "lucide-react";
+import { Activity } from "@/lib/tabler-icons";
 import { getSessionMuscleMap } from "@/api";
 import { MUSCLE_CANON, muscleLabel, normalizeMuscleWeights } from "@/lib/muscles";
 import MuscleFigure from "@/components/MuscleFigure";

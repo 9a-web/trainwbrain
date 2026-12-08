@@ -1,0 +1,671 @@
+/**
+ * Чат ИИ-Оракула (.ochat).
+ *
+ * Палитра/радиусы/тени — только через var(--orc-*), см. tokens.css.
+ * Структура: agentbar (роль) → лента → композер (снизу, над таб-баром).
+ */
+
+.ochat {
+  --ochat-kb: 0px;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  /* Высоту задаёт родитель: страница Оракула в режиме чата становится
+     flex-колонкой во весь экран, и чат занимает всё, что осталось под
+     шапкой. Так не нужны «магические» вычеты за шапку и таб-бар — браузер
+     считает сам, и композер всегда стоит над навигацией. */
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+
+/* Клавиатура открыта: поднимаем композер на измеренную высоту, иначе он
+   уезжает под неё вместе с последней строкой ленты. */
+.ochat[data-kb="on"] { padding-bottom: var(--ochat-kb); }
+
+/* ---------- плашка роли ---------- */
+.ochat-agentbar {
+  display: flex;
+  align-items: center;
+  gap: var(--orc-s3);
+  width: 100%;
+  margin-bottom: var(--orc-s2);
+  padding: 8px 10px;
+  border-radius: var(--orc-r-md);
+  border: 1px solid var(--orc-line);
+  background: var(--orc-surface);
+  color: var(--orc-text);
+  text-align: left;
+  cursor: pointer;
+}
+.ochat-agentbar:active { transform: scale(0.99); }
+.ochat-agentbar-icon {
+  flex: none;
+  width: 30px; height: 30px;
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-sm);
+}
+.ochat-agentbar-text { min-width: 0; display: flex; flex-direction: column; }
+.ochat-agentbar-name { font-size: var(--orc-fs-md); font-weight: 700; }
+.ochat-agentbar-tagline {
+  font-size: var(--orc-fs-xs);
+  color: var(--orc-text-mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ochat-agentbar-chev { margin-left: auto; flex: none; color: var(--orc-text-mute); }
+
+/* ---------- лента ---------- */
+.ochat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: var(--orc-s3);
+  padding: 8px 2px var(--orc-s3);
+  scrollbar-width: thin;
+  /* Мягкие края: без них обрезанный посередине строки текст у верхней и
+     нижней границы ленты читается как баг вёрстки. */
+  /* Растворение шире текстовой строки (20px): при 8px срез приходился
+     ровно по глифам и читался как «строка обрезана». */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 20px,
+    #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 20px,
+    #000 calc(100% - 18px), transparent 100%);
+}
+/* Кружок фоновых задач висит над композером и в чате накрывал текст ответа:
+   полоса ленты под ним гасилась тенью, но строки уходили под сам кружок, и
+   дочитать абзац можно было только ручной прокруткой. Отдаём кружку его
+   полосу — лента заканчивается выше него (margin, а не padding: padding
+   оставлял текст под кружком и просто добавлял пустоту в конце). Атрибут
+   ставит BgJobFloater, пока на экране есть кружок. */
+html[data-jobs-orb="on"] .ochat-scroll {
+  margin-bottom: 56px;
+}
+.ochat-scroll::-webkit-scrollbar { width: 4px; }
+.ochat-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 4px; }
+
+.ochat-row { display: flex; flex-direction: column; gap: 6px; animation: ochat-in 220ms var(--orc-ease) both; }
+.ochat-row.user { align-items: flex-end; }
+.ochat-row.bot { align-items: stretch; }
+
+@keyframes ochat-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* пузырь пользователя */
+.ochat-bubble {
+  max-width: 86%;
+  padding: 10px 13px 8px;
+  border-radius: var(--orc-r-lg) var(--orc-r-lg) var(--orc-r-xs) var(--orc-r-lg);
+  background: var(--orc-bubble-user);
+  border: 1px solid var(--orc-bubble-user-line);
+  color: var(--orc-text);
+  font-size: var(--orc-fs-md);
+}
+.ochat-bubble-text { display: block; white-space: pre-wrap; word-break: break-word; }
+.ochat-bubble-time {
+  display: block;
+  margin-top: 4px;
+  text-align: right;
+  font-size: 10px;
+  color: var(--orc-text-mute);
+}
+
+/* «печатает» */
+.ochat-think {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--orc-s2);
+  align-self: flex-start;
+  padding: 9px 13px;
+  border-radius: var(--orc-r-pill);
+  background: var(--orc-surface);
+  border: 1px solid var(--orc-line);
+  font-size: var(--orc-fs-sm);
+  color: var(--orc-text-dim);
+}
+.ochat-think-dot {
+  width: 7px; height: 7px;
+  border-radius: var(--orc-r-pill);
+  animation: ochat-pulse 1.1s infinite var(--orc-ease);
+}
+@keyframes ochat-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.72); } }
+
+.ochat-think-text { display: inline-flex; align-items: center; gap: 3px; }
+.ochat-dots { display: inline-flex; gap: 2px; margin-left: 2px; }
+.ochat-dots i {
+  width: 3px; height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: ochat-bounce 1.2s infinite ease-in-out;
+}
+.ochat-dots i:nth-child(2) { animation-delay: 0.15s; }
+.ochat-dots i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes ochat-bounce { 0%, 80%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
+
+.ochat-think-sec { font-size: var(--orc-fs-xs); color: var(--orc-text-mute); }
+
+.ochat-cancel {
+  align-self: flex-start;
+  padding: 4px 10px;
+  border-radius: var(--orc-r-pill);
+  border: 1px solid var(--orc-line);
+  background: transparent;
+  color: var(--orc-text-mute);
+  font-size: var(--orc-fs-xs);
+  cursor: pointer;
+}
+
+/* ошибка */
+.ochat-error {
+  display: flex;
+  align-items: center;
+  gap: var(--orc-s2);
+  padding: 11px 13px;
+  border-radius: var(--orc-r-md);
+  background: rgba(255, 90, 90, 0.09);
+  border: 1px solid rgba(255, 90, 90, 0.3);
+  color: #ffb3b3;
+  font-size: var(--orc-fs-sm);
+}
+.ochat-error svg { flex: none; }
+.ochat-error-text { min-width: 0; }
+.ochat-retry {
+  margin-left: auto;
+  flex: none;
+  padding: 6px 12px;
+  border-radius: var(--orc-r-pill);
+  border: 1px solid rgba(255, 90, 90, 0.4);
+  background: transparent;
+  color: #ffd0d0;
+  font-size: var(--orc-fs-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ---------- пустое состояние ---------- */
+.ochat-empty {
+  display: flex;
+  flex-direction: column;
+  gap: var(--orc-s2);
+  /* Пустое состояние центрируем по вертикали: раньше подсказки жались к
+     верху, а под ними оставалась мёртвая зона в половину экрана. */
+  margin-block: auto;
+}
+
+.ochat-hello {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--orc-s3);
+  /* Без рамки и фона: приветствие — это текст агента, а не ещё одна карточка
+     в стопке «карточка-в-карточке». */
+  padding: 0 var(--orc-s1);
+}
+.ochat-hello-avatar {
+  flex: none;
+  width: 38px; height: 38px;
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-md);
+}
+.ochat-hello-text {
+  margin: 0;
+  /* Приветствие — зачин, а не абзац: крупный кегль на 4 строки съедал
+     треть пустого состояния на 390×844. */
+  font-size: var(--orc-fs-md);
+  line-height: 1.45;
+  color: var(--orc-text);
+  font-weight: 500;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ochat-empty-label {
+  font-size: var(--orc-fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--orc-text-dim);
+  margin-top: var(--orc-s1);
+}
+
+.ochat-tasks {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  /* Ряды одинаковой высоты: пара карточек с разной длиной подписи иначе
+     разъезжалась по высоте и сетка выглядела «рваной». */
+  grid-auto-rows: 1fr;
+  gap: var(--orc-s2);
+  /* Сетка в чате живёт в скролл-контейнере: без min-width:0 колонка
+     «растягивается» по самому длинному заголовку и вылезает за экран. */
+  min-width: 0;
+}
+.ochat-task {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--orc-s2);
+  /* Растягиваем по высоте строки сетки: в паре «два ряда / один ряд»
+     карточки вставали разной высоты и сетка выглядела рваной. */
+  height: 100%;
+  min-height: 70px;
+  padding: 10px;
+  border-radius: var(--orc-r-md);
+  border: 1px solid var(--orc-line);
+  background: var(--orc-surface);
+  color: var(--orc-text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--orc-dur) var(--orc-ease), transform var(--orc-dur) var(--orc-ease);
+}
+.ochat-task:active { transform: scale(0.98); }
+.ochat-task:hover { border-color: var(--orc-accent-line); }
+.ochat-task-icon {
+  flex: none;
+  width: 26px; height: 26px;
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-xs);
+  background: var(--orc-accent-soft);
+  color: var(--orc-accent-2);
+}
+.ochat-task-body { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
+.ochat-task-title {
+  font-size: var(--orc-fs-sm);
+  font-weight: 600;
+  /* Длинные названия («Последние тренировки») переносим, а не обрезаем:
+     обрезка на середине слова читалась как баг вёрстки. Резервируем ровно
+     две строки — иначе подписи в соседних карточках встают на разной высоте. */
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.ochat-task-sub {
+  font-size: 11.5px;
+  line-height: 1.35;
+  /* #8f8f8f на 11px — ≈3.2:1, подзаголовки плиток читались хуже заголовков,
+     хотя несут смысл («перекосы, что просело»). */
+  color: var(--orc-text-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Примеры — пилюлями в строку: тремя полноширинными строками они
+   выталкивали низ экрана под композер. */
+.ochat-examples { display: flex; flex-wrap: wrap; gap: 6px; }
+.ochat-example {
+  max-width: 100%;
+  /* Правый отступ больше левого: без него последнее слово липло к рамке. */
+  padding: 9px 14px 9px 12px;
+  border-radius: var(--orc-r-pill);
+  border: 1px solid var(--orc-line-strong);
+  /* Прозрачный фон + тусклый цвет = «подпись», а не «нажми меня»: пилюли
+     читались как неактивный текст. */
+  background: var(--orc-surface);
+  color: var(--orc-text);
+  font-size: var(--orc-fs-xs);
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ochat-example:hover { color: var(--orc-text); border-color: var(--orc-line-strong); }
+
+/* ---------- «вниз» ---------- */
+.ochat-jump {
+  position: absolute;
+  left: 50%;
+  bottom: 116px;
+  transform: translateX(-50%);
+  width: 34px; height: 34px;
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-pill);
+  border: 1px solid var(--orc-line-strong);
+  background: var(--orc-surface-2);
+  color: var(--orc-text);
+  box-shadow: var(--orc-shadow-2);
+  cursor: pointer;
+  z-index: 3;
+  animation: ochat-in 160ms var(--orc-ease) both;
+}
+
+/* ---------- композер ---------- */
+.ochat-composer {
+  flex: none;
+  margin-top: var(--orc-s2);
+  padding-top: var(--orc-s3);
+  /* Свечение луча выходит за границы панели на несколько пикселей — без
+     этого запаса снизу оно срезалось кромкой экрана и контур выглядел
+     обрубленным. */
+  padding-bottom: 10px;
+  /* Фейд-подложка: лента «уезжает» под композер, а не прилипает к контролам. */
+  background: linear-gradient(to top, var(--orc-bg) 62%, rgba(22, 22, 22, 0.86) 86%, transparent);
+  border-top: 1px solid var(--orc-line);
+}
+
+.ochat-count { margin-left: var(--orc-s2); font-size: 10.5px; color: var(--orc-text-mute); flex: none; }
+.ochat-count.over { color: var(--orc-danger); }
+
+.ochat-field {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 6px 6px 6px 14px;
+  border-radius: var(--orc-r-lg);
+  border: 1px solid var(--orc-line-strong);
+  background: var(--orc-surface);
+  transition: border-color var(--orc-dur) var(--orc-ease), box-shadow var(--orc-dur) var(--orc-ease);
+}
+/* Внутри панели поле рамки не рисует: контур у панели один и его обводит луч. */
+.ochat-panel .ochat-field { border: 0; padding: 4px 2px 0 7px; background: transparent; }
+
+/* ---------- луч по контуру поля ввода ---------- */
+/* BorderBeam сам рисует слои, считает радиус от первого ребёнка и следит за
+   его изменениями — от нас только место в потоке. */
+.ochat-beam {
+  display: block;
+  width: 100%;
+  border-radius: var(--orc-r-lg);
+}
+/* Одна панель на весь ввод: чипы и поле живут в общей рамке, которую обводит
+   луч. Раньше кнопки висели отдельной строкой над полем и «плавали» без
+   опоры. */
+.ochat-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 7px 8px;
+  border-radius: var(--orc-r-lg);
+  border: 1px solid var(--orc-line);
+  background: linear-gradient(180deg, var(--orc-surface-2), var(--orc-surface));
+}
+.ochat-panel-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 1px;
+}
+/* Чип — та же пилюля с внутренним бликом, что в референсе: без inset-тени
+   на тёмном фоне он читался просто как серая плашка. */
+.ochat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px 0 7px;
+  border: 0;
+  border-radius: var(--orc-r-pill);
+  background: rgba(255, 255, 255, 0.04);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.02),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
+  color: var(--orc-text-dim);
+  font: inherit;
+  font-size: var(--orc-fs-xs);
+  cursor: pointer;
+  transition: color var(--orc-dur) var(--orc-ease), background var(--orc-dur) var(--orc-ease);
+}
+.ochat-chip:hover { color: var(--orc-text); background: rgba(255, 255, 255, 0.07); }
+.ochat-chip:active { transform: scale(0.97); }
+.ochat-input {
+  flex: 1;
+  min-width: 0;
+  max-height: 132px;
+  padding: 9px 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  color: var(--orc-text);
+  font: inherit;
+  font-size: var(--orc-fs-md);
+  line-height: 1.45;
+}
+.ochat-input::placeholder { color: var(--orc-text-mute); }
+
+.ochat-send {
+  flex: none;
+  width: 36px; height: 36px;
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-pill);
+  border: 0;
+  background: var(--orc-accent);
+  color: var(--orc-accent-ink);
+  cursor: pointer;
+  transition: opacity var(--orc-dur) var(--orc-ease), transform var(--orc-dur) var(--orc-ease);
+}
+.ochat-send:active { transform: scale(0.94); }
+.ochat-send:disabled { opacity: 0.5; cursor: default; }
+.ochat-send.stop { background: var(--orc-surface-3); color: var(--orc-text); }
+
+.ochat-hint {
+  padding: 5px 4px 0;
+  font-size: 10.5px;
+  color: var(--orc-text-mute);
+  text-align: center;
+}
+
+/* ---------- листы ---------- */
+.ochat-sheet-wrap { position: fixed; inset: 0; z-index: 60; display: flex; align-items: flex-end; }
+.ochat-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.58);
+  animation: ochat-fade 160ms var(--orc-ease) both;
+}
+@keyframes ochat-fade { from { opacity: 0; } to { opacity: 1; } }
+
+.ochat-sheet {
+  position: relative;
+  width: 100%;
+  max-width: 620px;
+  margin: 0 auto;
+  max-height: 74dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--orc-r-xl) var(--orc-r-xl) 0 0;
+  background: var(--orc-surface);
+  border-top: 1px solid var(--orc-line-strong);
+  box-shadow: var(--orc-shadow-up);
+  padding-bottom: calc(var(--orc-nav) * 0.5);
+  animation: ochat-up 220ms var(--orc-ease) both;
+}
+@keyframes ochat-up { from { transform: translateY(24px); opacity: 0.6; } to { transform: none; opacity: 1; } }
+
+.ochat-sheet-head {
+  display: flex;
+  align-items: center;
+  padding: var(--orc-s4) var(--orc-s4) var(--orc-s2);
+}
+.ochat-sheet-title { font-size: var(--orc-fs-lg); font-weight: 700; }
+.ochat-sheet-close {
+  margin-left: auto;
+  width: 32px; height: 32px;
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-pill);
+  border: 0;
+  background: var(--orc-surface-2);
+  color: var(--orc-text-dim);
+  cursor: pointer;
+}
+.ochat-sheet-body {
+  overflow-y: auto;
+  padding: 0 var(--orc-s4) var(--orc-s3);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ochat-sheet-note {
+  padding: var(--orc-s3) var(--orc-s4) 0;
+  font-size: var(--orc-fs-xs);
+  color: var(--orc-text-mute);
+  border-top: 1px solid var(--orc-line);
+  margin-top: var(--orc-s2);
+}
+.ochat-sheet-loading,
+.ochat-sheet-empty {
+  padding: var(--orc-s5);
+  text-align: center;
+  color: var(--orc-text-mute);
+  font-size: var(--orc-fs-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* выбор агента */
+.ochat-agent-option {
+  display: flex;
+  align-items: center;
+  gap: var(--orc-s3);
+  padding: 11px;
+  border-radius: var(--orc-r-md);
+  border: 1px solid var(--orc-line);
+  background: transparent;
+  color: var(--orc-text);
+  text-align: left;
+  cursor: pointer;
+}
+.ochat-agent-option.active { border-color: var(--orc-accent-line); background: var(--orc-accent-soft); }
+.ochat-agent-option-icon {
+  flex: none;
+  width: 34px; height: 34px;
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-sm);
+}
+.ochat-agent-option-body { display: flex; flex-direction: column; min-width: 0; }
+.ochat-agent-option-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--orc-fs-md);
+  font-weight: 600;
+}
+.ochat-agent-option-tagline { font-size: var(--orc-fs-xs); color: var(--orc-text-mute); }
+.ochat-agent-option-check { margin-left: auto; flex: none; color: var(--orc-accent); }
+
+.ochat-badge {
+  padding: 1px 6px;
+  border-radius: var(--orc-r-pill);
+  background: var(--orc-surface-3);
+  color: var(--orc-text-dim);
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+/* история */
+.ochat-thread {
+  display: flex;
+  align-items: center;
+  gap: var(--orc-s3);
+  padding: 11px;
+  border-radius: var(--orc-r-md);
+  border: 1px solid transparent;
+  background: var(--orc-surface-2);
+  cursor: pointer;
+}
+.ochat-thread.active { border-color: var(--orc-accent-line); }
+.ochat-thread-icon { flex: none; color: var(--orc-text-mute); }
+.ochat-thread-body { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.ochat-thread-title {
+  font-size: var(--orc-fs-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ochat-thread-meta { font-size: 10.5px; color: var(--orc-text-mute); }
+.ochat-thread-del {
+  flex: none;
+  width: 28px; height: 28px;
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-xs);
+  border: 0;
+  background: transparent;
+  color: var(--orc-text-mute);
+  cursor: pointer;
+}
+.ochat-thread-del:hover { color: var(--orc-danger); background: rgba(255, 90, 90, 0.1); }
+
+/* подтверждение */
+.ochat-confirm {
+  position: relative;
+  width: calc(100% - 32px);
+  max-width: 420px;
+  margin: 0 auto var(--orc-nav);
+  padding: var(--orc-s5);
+  border-radius: var(--orc-r-xl);
+  background: var(--orc-surface-2);
+  border: 1px solid var(--orc-line-strong);
+  box-shadow: var(--orc-shadow-2);
+  text-align: center;
+  animation: ochat-in 180ms var(--orc-ease) both;
+}
+.ochat-confirm-icon {
+  width: 44px; height: 44px;
+  margin: 0 auto var(--orc-s3);
+  display: grid; place-items: center;
+  border-radius: var(--orc-r-pill);
+  background: var(--orc-accent-soft);
+  color: var(--orc-accent-2);
+}
+.ochat-confirm-title { font-size: var(--orc-fs-lg); font-weight: 700; }
+.ochat-confirm-why { margin-top: 6px; font-size: var(--orc-fs-sm); color: var(--orc-text-dim); }
+.ochat-confirm-hint { margin-top: var(--orc-s3); font-size: var(--orc-fs-xs); color: var(--orc-text-mute); }
+.ochat-confirm-actions { display: flex; gap: var(--orc-s2); margin-top: var(--orc-s4); }
+
+.ochat-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--orc-r-md);
+  border: 1px solid var(--orc-line-strong);
+  background: transparent;
+  color: var(--orc-text);
+  font-size: var(--orc-fs-md);
+  font-weight: 600;
+  cursor: pointer;
+}
+.ochat-btn.primary { background: var(--orc-accent); border-color: var(--orc-accent); color: var(--orc-accent-ink); }
+.ochat-btn:disabled { opacity: 0.6; }
+
+.spin { animation: ochat-spin 900ms linear infinite; }
+@keyframes ochat-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .ochat-row, .ochat-confirm, .ochat-sheet { animation: none; }
+  .ochat-dots i, .ochat-think-dot { animation: none; }
+}
+
+/* Пилюля-пример должна отвечать на касание: без :active она выглядела
+   статичной подписью, а не подсказкой, на которую можно нажать. */
+.ochat-example:active { background: var(--orc-surface-3); }
+.ochat-example:focus-visible,
+.ochat-task:focus-visible {
+  outline: 2px solid var(--orc-accent);
+  outline-offset: 2px;
+}
+
+/* Луч — в том числе индикатор фокуса. При выключенной системой анимации он
+   замирает, поэтому панель должна показать фокус статично. */
+@media (prefers-reduced-motion: reduce) {
+  .ochat-panel:focus-within {
+    border-color: var(--orc-accent-line);
+    box-shadow: 0 0 0 3px rgba(255, 138, 36, 0.10);
+  }
+}

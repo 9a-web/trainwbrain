@@ -1,4 +1,8 @@
-.session-detail-page { min-height: 100vh; background: radial-gradient(circle at 50% -10%, rgba(255,120,20,.16), transparent 35%), #151515; color:#fff; }
+/* Нижнего запаса здесь раньше не было вовсе: последняя карточка отчёта
+   уходила под панель навигации. Отчёт — обычный маршрут приложения (/stats/
+   session/:id), панель на нём видна, поэтому запас живой; на иммерсивных
+   экранах токен сам равен нулю. safe-area уже входит в токен. */
+.session-detail-page { min-height: 100vh; padding-bottom: calc(var(--twb-nav-space, 86px) + 8px); background: radial-gradient(circle at 50% -10%, rgba(255,120,20,.16), transparent 35%), #151515; color:#fff; }
 .session-detail-header, .session-detail-content { width:min(100% - 30px, 860px); margin:0 auto; }
 .session-detail-header { display:flex; align-items:center; gap:13px; padding:25px 0 16px; }
 .session-detail-header > button { display:grid; place-items:center; width:38px; height:38px; color:#fff; background:rgba(255,255,255,.07); border:1px solid rgba(255,255,255,.1); border-radius:13px; cursor:pointer; }
@@ -58,3 +62,4 @@
 .session-detail-state-actions button:first-child:not(:last-child) { background:rgba(255,255,255,.1); }
 .session-model-empty button { margin-top:6px; padding:8px 12px; border:1px solid rgba(255,255,255,.12); border-radius:10px; color:#fff; background:rgba(255,255,255,.06); font:600 11px inherit; cursor:pointer; }
 @media (max-width:560px) { .session-detail-header, .session-detail-content { width:calc(100% - 24px); } .session-detail-header { gap:9px; } .session-complete-badge { padding:6px; font-size:0 !important; } .session-summary-card { padding:19px; } .session-summary-card strong { font-size:34px; } .session-metrics-grid { grid-template-columns:repeat(2,1fr); } .session-muscle-card, .session-exercises-card { padding:16px; } .session-body-stage, .session-body-stage .mb3d, .session-body-stage .mb3d-stage { min-height:370px; height:370px; } }
+.session-exercise-row small.session-ex-comment { color: rgba(255,255,255,.66); font-size: 10px; font-style: italic; }

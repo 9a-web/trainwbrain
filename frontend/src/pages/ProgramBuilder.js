@@ -1,15 +1,18 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft, Plus, Trash2, CopyPlus, ChevronDown, ChevronUp,
   Search, Check, Loader2, CloudUpload, X, GripVertical, ArrowRight,
-} from "lucide-react";
-import { toast } from "sonner";
+} from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { PulsingBorder } from "@paper-design/shaders-react";
 import { useUser } from "@/context/UserContext";
-import { getTemplate, updateTemplate, getExercises, createExercise } from "@/api";
+import { getTemplate, updateTemplate, getExercises } from "@/api";
+import ExerciseConstructorModal from "@/components/ExerciseConstructorModal";
 import { haptic } from "@/lib/platform";
 import { useBackButton } from "@/hooks/useTelegramUI";
+// Нижняя навигация закрывала липкую панель сохранения конструктора.
+import { NAV_MODES, useNavRouteMode } from "@/context/NavChromeContext";
 import "./ProgramBuilder.css";
 
 const LEVELS = [
@@ -57,35 +60,32 @@ const schemeSummary = (ex) => {
 function ExercisePicker({ tg, onPick, onClose }) {
   const [list, setList] = useState([]);
   const [q, setQ] = useState("");
-  const [customName, setCustomName] = useState("");
-  const [customMuscle, setCustomMuscle] = useState("chest");
-  const [creating, setCreating] = useState(false);
-  const [customOpen, setCustomOpen] = useState(false);
+  // Создание упражнения — через общий конструктор: он проверяет дубли, знает
+  // канонические мышцы и сохраняет синонимы. Прежняя мини-форма (название +
+  // одна «группа» из 7 legacy-ключей) плодила дубли и ломала карту мышц.
+  const [constructorOpen, setConstructorOpen] = useState(false);
 
-  useEffect(() => {
+  const load = useCallback(() => {
     getExercises({ owner: tg }).then(setList).catch(() => setList([]));
   }, [tg]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
 
   const filtered = useMemo(() => {
     const s = q.trim().toLowerCase();
     if (!s) return list;
-    return list.filter((e) => (e.name || "").toLowerCase().includes(s));
+    return list.filter((e) => (e.name || "").toLowerCase().includes(s)
+      || (e.aliases || []).some((a) => (a || "").toLowerCase().includes(s)));
   }, [list, q]);
 
-  const createCustom = async () => {
-    const name = customName.trim();
-    if (name.length < 2 || creating) return;
-    setCreating(true);
-    try {
-      const ex = await createExercise({
-        name, muscle_groups: [customMuscle], owner_telegram_id: tg,
-      });
-      onPick(ex);
-    } catch (e) {
-      toast.error("Не удалось создать упражнение");
-    } finally {
-      setCreating(false);
-    }
+  const handleCreated = (ex) => {
+    setConstructorOpen(false);
+    if (ex) onPick(ex);
+    // Каталог мог пополниться (или тренер вышел из конструктора, ничего не
+    // создав) — перечитываем список, чтобы поиск не показывал устаревшие данные.
+    load();
   };
 
   return (
@@ -113,31 +113,22 @@ function ExercisePicker({ tg, onPick, onClose }) {
           {!filtered.length ? <p className="pb-empty">Ничего не найдено</p> : null}
         </div>
         <div className="pb-custom">
-          <button className="pb-custom-toggle" onClick={() => setCustomOpen((v) => !v)}
+          {/* Тот же testid, что был у старой мини-формы: кнопка теперь
+              открывает полноценный конструктор упражнения. */}
+          <button className="pb-custom-toggle" onClick={() => setConstructorOpen(true)}
             data-testid="picker-custom-toggle">
-            <Plus size={15} /> Своё упражнение
+            <Plus size={15} /> Создать упражнение
           </button>
-          {customOpen ? (
-            <div className="pb-custom-form">
-              <input value={customName} onChange={(e) => setCustomName(e.target.value)}
-                placeholder="Название" data-testid="custom-ex-name" />
-              <div className="pb-chips">
-                {MUSCLES.map((m) => (
-                  <button key={m.key}
-                    className={`pb-chip ${customMuscle === m.key ? "active" : ""}`}
-                    onClick={() => setCustomMuscle(m.key)}>
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-              <button className="pb-btn-primary" onClick={createCustom}
-                disabled={creating || customName.trim().length < 2} data-testid="custom-ex-create">
-                {creating ? "Создаём…" : "Создать и добавить"}
-              </button>
-            </div>
-          ) : null}
         </div>
       </div>
+
+      {constructorOpen ? (
+        <ExerciseConstructorModal
+          preset={q.trim() ? { name: q.trim() } : null}
+          onSaved={handleCreated}
+          onClose={() => { setConstructorOpen(false); load(); }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -255,6 +246,9 @@ function ExerciseEditor({ ex, onSave, onDelete, onClose }) {
 
 // ---------- Страница конструктора ----------
 export default function ProgramBuilder() {
+  // Редактор объявляет режим до раннего `if (!tpl)`: тот рендерит заглушку
+  // загрузки, и все хуки должны быть вызваны одинаково в обоих проходах.
+  useNavRouteMode(NAV_MODES.HIDDEN);
   const { templateId } = useParams();
   const { user } = useUser();
   const navigate = useNavigate();

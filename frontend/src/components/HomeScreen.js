@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { Activity, ChevronRight, Dumbbell, Sparkles, Users } from "lucide-react";
+import { Activity, ChevronRight, Dumbbell, Users, NotebookPen, CalendarDays } from "@/lib/tabler-icons";
 import { useUser } from "@/context/UserContext";
 import { getCardioStats, getStats, getCoachClients } from "@/api";
 import { useCapabilities } from "@/hooks/useCapabilities";
 import DateSelector from "@/components/DateSelector";
-import useBackgroundJobs from "@/hooks/useBackgroundJobs";
+import AutoPlanModal from "@/components/AutoPlanModal";
 import { haptic } from "@/lib/platform";
+// Главный экран — витрина: панель навигации закреплена и не уезжает при прокрутке.
+import { NAV_MODES, useNavRouteMode } from "@/context/NavChromeContext";
 import "@/App.css";
 
 const pluralize = (n, forms) => {
@@ -31,22 +33,6 @@ const getGreetingData = () => {
   return { text: "Доброй ночи", icon: "/night.svg" };
 };
 
-/**
- * Маршрут для возврата к фоновой задаче.
- * Задачи вида generate/refine/parse/parse-photo ведут на страницу ИИ.
- * diary-задачи ведут на /profile (дневник).
- */
-function routeForBgJob(job) {
-  const kind = job.kind || "";
-  if (kind.startsWith("diary_")) {
-    return "/profile";
-  }
-  if (kind === "cardio_parse") {
-    return "/cardio";
-  }
-  return `/programs/ai?job=${encodeURIComponent(job.id)}`;
-}
-
 const avatarFor = (a) => {
   if (a?.picture) return a.picture;
   const name = encodeURIComponent(a?.first_name || "U");
@@ -54,17 +40,24 @@ const avatarFor = (a) => {
 };
 
 export default function HomeScreen({ readOnly = false, notice = null, showPlan = true }) {
+  // Главная — короткая витрина: панель не должна уезжать от случайного скролла.
+  useNavRouteMode(NAV_MODES.ALWAYS);
   const { user, avatarUrl } = useUser();
   const navigate = useNavigate();
   const [streak, setStreak] = useState(0);
   const [cardio, setCardio] = useState(null);
-  const { jobs, runningCount } = useBackgroundJobs();
   const { coachMode } = useCapabilities();
+
+  // В режиме тренера на главном экране два режима: «Дневник» (вести запись
+  // вживую) и «План» (карточки недели + силовая по плану). По умолчанию дневник.
+  const [coachView, setCoachView] = useState("diary");
+  const [planModalOpen, setPlanModalOpen] = useState(false);
 
   // Режим тренера: список клиентов. Свои тренировки на главном экране не
   // показываются — вместо них тренировка выбранного клиента.
   const [coachClients, setCoachClients] = useState([]);
   const [clientsLoading, setClientsLoading] = useState(false);
+  const [clientsTick, setClientsTick] = useState(0);
   // Выбранный клиент: изначально никто не выбран — тогда вместо тренировки
   // показывается подсказка.
   const [selectedAid, setSelectedAid] = useState(null);
@@ -87,12 +80,18 @@ export default function HomeScreen({ readOnly = false, notice = null, showPlan =
       })
       .catch(() => setCoachClients([]))
       .finally(() => setClientsLoading(false));
-  }, [coachMode, user?.telegram_id]);
+  }, [coachMode, user?.telegram_id, clientsTick]);
 
   const selectedAthlete = useMemo(
     () => coachClients.find((c) => c.athlete?.telegram_id === selectedAid)?.athlete || null,
     [coachClients, selectedAid]
   );
+
+  // При смене подопечного всегда открываем «Дневник» — это основной рабочий
+  // экран тренера; план доступен переключателем.
+  useEffect(() => {
+    if (selectedAid) setCoachView("diary");
+  }, [selectedAid]);
 
   useEffect(() => {
     if (!user?.telegram_id) return undefined;
@@ -187,32 +186,10 @@ export default function HomeScreen({ readOnly = false, notice = null, showPlan =
             />
           </div>
 
-          {/* Фоновые задачи ИИ — плашка с количеством активных процессов */}
-          {jobs.length > 0 ? (
-            <div className="bg-jobs-bar" data-testid="bg-jobs-bar">
-              {jobs.map((job) => (
-                <button
-                  key={job.id}
-                  type="button"
-                  className={`bg-job-chip ${job.status === "running" ? "running" : job.status === "done" ? "done" : "error"}`}
-                  onClick={() => navigate(routeForBgJob(job))}
-                  aria-label={`Фоновая задача: ${job.preview || job.kind} (${job.status === "running" ? "выполняется" : job.status === "done" ? "готова" : "ошибка"})`}
-                  data-testid={`bg-job-${job.id}`}
-                >
-                  <Sparkles size={14} />
-                  <span className="bg-job-label">{job.preview || job.kind}</span>
-                  <span className="bg-job-status">
-                    {job.status === "running" ? "⋯" : job.status === "done" ? "✓" : "✗"}
-                  </span>
-                </button>
-              ))}
-              {runningCount > 0 ? (
-                <span className="bg-jobs-count" data-testid="bg-jobs-count">
-                  {runningCount} активн{runningCount === 1 ? "ая" : "ые"}
-                </span>
-              ) : null}
-            </div>
-          ) : null}
+          {/* Зона под приветствием пустая. Ответы Оракула здесь не показываем:
+              главный — витрина тренировки, а не лента ИИ (см.
+              docs/oracle/HOME_FEED_AND_JOBS.md, раздел 6). Ответ живёт в чате
+              /ai/oracle, вернуться к недавнему можно из нижнего кружка задач. */}
 
           {/* Training Streak — ведёт к экрану тренировочной серии.
               В режиме тренера главный экран — рабочее место: свои тренировки
@@ -323,7 +300,9 @@ export default function HomeScreen({ readOnly = false, notice = null, showPlan =
                           <img className="home-coach-avatar-img" src={avatarFor(a)} alt={a.first_name || "Клиент"} />
                         </div>
                         <span className="home-coach-avatar-name">{a.first_name || "Клиент"}</span>
-                        {a.username ? <span className="home-coach-avatar-plan">@{a.username}</span> : null}
+                        <span className={`home-coach-avatar-plan ${c.plan ? "" : "is-noplan"}`}>
+                          {c.plan?.name || "без плана"}
+                        </span>
                       </button>
                     );
                   })}
@@ -334,12 +313,61 @@ export default function HomeScreen({ readOnly = false, notice = null, showPlan =
 
           {/* План недели и тренировка: своя (спортсмен) или выбранного клиента
               (тренер). В режиме тренера интерфейс и дизайн — те же. */}
-          {coachMode || showPlan ? (
-            <DateSelector
-              readOnly={readOnly}
-              coachId={coachMode ? user?.telegram_id : null}
-              athlete={coachMode ? selectedAthlete : null}
-            />
+          {coachMode ? (
+            <>
+              {/* Режимы главного экрана тренера: «Дневник» и «План» */}
+              <div className="home-coach-tabs" role="tablist" aria-label="Режим работы с подопечным">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={coachView === "diary"}
+                  className={`home-coach-tab ${coachView === "diary" ? "active" : ""}`}
+                  onClick={() => { haptic("light"); setCoachView("diary"); }}
+                  data-testid="home-coach-tab-diary"
+                >
+                  <NotebookPen size={15} /> Дневник
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={coachView === "plan"}
+                  className={`home-coach-tab ${coachView === "plan" ? "active" : ""}`}
+                  onClick={() => { haptic("light"); setCoachView("plan"); }}
+                  data-testid="home-coach-tab-plan"
+                >
+                  <CalendarDays size={15} /> План
+                </button>
+              </div>
+
+              {!selectedAthlete ? (
+                <div className="home-coach-hint" data-testid="home-coach-hint">
+                  <Dumbbell size={16} />
+                  <span>Выберите подопечного сверху — дневник и план загрузятся автоматически.</span>
+                </div>
+              ) : (
+                <DateSelector
+                  readOnly={readOnly}
+                  coachId={user?.telegram_id}
+                  athlete={selectedAthlete}
+                  diaryMode={coachView === "diary"}
+                  onOpenDiary={() => setCoachView("diary")}
+                  onRequestPlan={() => setPlanModalOpen(true)}
+                  onDiarySaved={() => setClientsTick((t) => t + 1)}
+                />
+              )}
+
+              {selectedAthlete ? (
+                <AutoPlanModal
+                  open={planModalOpen}
+                  onClose={() => setPlanModalOpen(false)}
+                  coachId={user?.telegram_id}
+                  athlete={selectedAthlete}
+                  onApplied={() => setClientsTick((t) => t + 1)}
+                />
+              ) : null}
+            </>
+          ) : showPlan ? (
+            <DateSelector readOnly={readOnly} coachId={null} athlete={null} />
           ) : null}
         </main>
       </div>

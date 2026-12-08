@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, Bell, Clock, Trophy, UserCheck, Moon, Volume2 } from "lucide-react";
-import { toast } from "sonner";
+import { ArrowLeft, Bell, Clock, Trophy, UserCheck, Moon, Volume2 } from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { useUser } from "@/context/UserContext";
 import { haptic } from "@/lib/platform";
 import { useBackButton } from "@/hooks/useTelegramUI";

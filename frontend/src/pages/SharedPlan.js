@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
-import { Dumbbell, Loader2 } from "lucide-react";
+import { Dumbbell, Loader2 } from "@/lib/tabler-icons";
 import { getSharedPlanByToken } from "@/api";
 
 const C = {

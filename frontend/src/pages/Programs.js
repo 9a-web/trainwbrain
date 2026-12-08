@@ -3,8 +3,8 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import {
   ArrowLeft, Check, Dumbbell, PencilLine, Link2, Sparkles,
   Share2, Trash2, Copy, Send, X,
-} from "lucide-react";
-import { toast } from "sonner";
+} from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { useUser } from "@/context/UserContext";
 import {
   getTemplates, getActivePlan, createPlan, createTemplate,

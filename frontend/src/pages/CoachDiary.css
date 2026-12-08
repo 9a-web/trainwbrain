@@ -4,7 +4,10 @@
   min-height: 100vh;
   background: #1C1C1C;
   color: #fff;
-  padding: 40px 20px 60px;
+  /* Запас снизу — под живую панель навигации. Дневник тренера объявляет
+     режим HIDDEN, поэтому токен там равен нулю и остаётся только «воздух»:
+     собственный safe-area уже держит липкий футер .cd-footer. */
+  padding: 40px 20px calc(var(--twb-nav-space, 86px) + 8px);
   max-width: 720px;
   margin: 0 auto;
 }
@@ -179,42 +182,20 @@
 }
 
 /* --- Control bar: date, actions --- */
-.cd-controls {
+.cd-top-row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
+  min-height: 36px;
 }
-.cd-date-nav {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  background: #2a2a2a;
-  border-radius: 12px;
-  padding: 6px 12px;
+.cd-top-row .launch-button {
   flex-shrink: 0;
-}
-.cd-date-nav button {
-  background: transparent;
-  border: none;
-  color: rgba(255, 255, 255, 0.6);
-  cursor: pointer;
-  padding: 4px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.cd-date-label {
-  font-size: 14px;
-  font-weight: 700;
-  color: #FFB36B;
-  text-transform: capitalize;
-  min-width: 120px;
-  text-align: center;
 }
 
 .cd-save-status {
-  margin-left: auto;
+  flex-shrink: 0;
   font-size: 12px;
   font-weight: 600;
   padding: 5px 10px;
@@ -229,6 +210,10 @@
 .cd-save-status.unsaved {
   background: rgba(255, 176, 32, 0.12);
   color: #FFB020;
+}
+.cd-save-status.error {
+  background: rgba(255, 92, 92, 0.14);
+  color: #FF7A7A;
 }
 
 /* --- Empty state --- */
@@ -649,6 +634,33 @@
   padding: 4px 0;
   font-style: italic;
 }
+
+.cd-client-select-empty {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.45);
+  padding: 8px 2px 14px;
+  line-height: 1.5;
+}
+
+.cd-autoplan-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 8px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 138, 36, 0.4);
+  background: rgba(255, 138, 36, 0.1);
+  color: #FFB36B;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.cd-autoplan-btn:hover { background: rgba(255, 138, 36, 0.18); }
+.cd-autoplan-btn:active { transform: scale(0.97); }
 
 /* --- Responsive --- */
 @media (max-width: 374px) {

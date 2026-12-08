@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { X, Dumbbell, CalendarDays, Flame, TrendingUp, Coffee, Play } from "lucide-react";
+import { X, Dumbbell, CalendarDays, Flame, TrendingUp, Coffee, Play } from "@/lib/tabler-icons";
+import { useNavOverlay } from "@/context/NavChromeContext";
 import "./AiProgramPreview.css";
 
 const MUSCLE_LABELS = {
@@ -53,6 +54,9 @@ const dayStats = (day, isPct) => {
 };
 
 export function AiProgramPreview({ open, tpl, onClose, onUse }) {
+  // Предпросмотр программы — полноэкранный лист со своим футером; нижняя
+  // навигация под ним перекрывала бы кнопку «Применить».
+  useNavOverlay(open);
   const [weekIdx, setWeekIdx] = useState(0);
   const [fullscreen, setFullscreen] = useState(false);
   const sheetRef = useRef(null);

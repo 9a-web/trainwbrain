@@ -20,6 +20,104 @@ logger = logging.getLogger(__name__)
 
 scheduler = AsyncIOScheduler()
 
+# Через сколько часов забытая тренировка считается «зависшей».
+STALE_SESSION_HOURS = 18
+
+
+def _parse_ts(value):
+    """Приводит метку времени из Mongo к aware-datetime.
+
+    В коллекции `workout_sessions` поля времени лежат вперемешку: часть —
+    строки ISO (`2026-11-30T07:38:39.440921+00:00`), часть — BSON Date
+    (`status_updated_at`). Поэтому сравнивать их в запросе нельзя: парсим
+    в Python и сравниваем уже datetime.
+    """
+    from datetime import datetime, timezone
+
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        txt = value.strip().replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(txt)
+        except ValueError:
+            return None
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return None
+
+
+async def close_stale_sessions(db: AsyncIOMotorDatabase,
+                               max_age_hours: float = STALE_SESSION_HOURS,
+                               dry_run: bool = False):
+    """Закрывает «зависшие» тренировки в статусе in_progress.
+
+    Забытая тренировка не истекает никогда и создаёт две проблемы:
+    клиент навсегда отображается у тренера как «тренируется сейчас»
+    (`GET /coach/{tg}/clients` считает `is_training_now` просто по статусу),
+    а старт новой блокируется ответом 409 в `/sessions/start`.
+
+    Сессия закрывается, только если последняя активность по ней старше
+    `max_age_hours`. Данные (упражнения/подходы) не удаляются. Признак
+    `auto_closed` отличает такое закрытие от настоящего завершения; в
+    статистику оно не попадёт, если ни одно упражнение не доведено до
+    `status == "done"` (см. `_finished_sessions` в server.py).
+    """
+    from datetime import datetime, timezone, timedelta
+
+    if max_age_hours <= 0:
+        return 0
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=max_age_hours)
+
+    stale = []
+    cursor = db.workout_sessions.find({"status": "in_progress"})
+    async for s in cursor:
+        last = None
+        for key in ("last_event_at", "updated_at", "started_at", "created_at"):
+            ts = _parse_ts(s.get(key))
+            if ts and (last is None or ts > last):
+                last = ts
+        if last is None or last < cutoff:
+            stale.append(s)
+
+    if not stale:
+        logger.info("close_stale_sessions: no stale sessions")
+        return 0
+
+    if dry_run:
+        logger.info(f"close_stale_sessions (dry-run): would close {len(stale)} session(s)")
+        return len(stale)
+
+    closed = 0
+    for s in stale:
+        # Условие по status защищает от гонки: если спортсмен завершил
+        # тренировку между выборкой и апдейтом, мы её не перезапишем.
+        res = await db.workout_sessions.update_one(
+            {"id": s["id"], "status": "in_progress"},
+            {"$set": {
+                "status": "finished",
+                "finished_at": now.isoformat(),
+                "auto_closed": True,
+                "closed_reason": f"stale_in_progress_gt_{max_age_hours}h",
+                "live_status": "idle",
+                "paused": False,
+                "updated_at": now.isoformat(),
+                "status_updated_at": now,
+            }},
+        )
+        closed += res.modified_count
+        if res.modified_count:
+            logger.info(
+                f"close_stale_sessions: closed session {s.get('id')} "
+                f"(athlete {s.get('athlete_telegram_id')}, date {s.get('date')})"
+            )
+
+    logger.info(f"close_stale_sessions: closed {closed} stale session(s) older than {max_age_hours}h")
+    return closed
+
 
 def init_scheduler(db: AsyncIOMotorDatabase):
     """
@@ -76,8 +174,22 @@ def init_scheduler(db: AsyncIOMotorDatabase):
         max_instances=1
     )
     logger.info("Scheduled: cleanup_notification_logs (weekly on Monday at 03:00 UTC)")
-    
-    logger.info("Scheduler initialized with 4 jobs")
+
+    # Задача 5: Закрытие «зависших» тренировок (каждый час)
+    # Без неё забытая сессия in_progress блокирует старт новых навсегда (409)
+    # и держит клиента в статусе «тренируется сейчас».
+    scheduler.add_job(
+        func=close_stale_sessions,
+        trigger=IntervalTrigger(hours=1),
+        args=[db],
+        id="close_stale_sessions",
+        name="Закрытие зависших тренировок",
+        replace_existing=True,
+        max_instances=1
+    )
+    logger.info(f"Scheduled: close_stale_sessions (hourly, >{STALE_SESSION_HOURS}h)")
+
+    logger.info("Scheduler initialized with 5 jobs")
 
 
 def start_scheduler():

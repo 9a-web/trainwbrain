@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { X, Search, ChevronRight, Dumbbell, ArrowLeft } from "lucide-react";
+import { X, Search, ChevronRight, Dumbbell, ArrowLeft, Plus } from "@/lib/tabler-icons";
 import { getExercises } from "@/api";
+import ExerciseConstructorModal from "./ExerciseConstructorModal";
+import { useNavOverlay } from "@/context/NavChromeContext";
 import "./ExercisePickerModal.css";
 
 const MUSCLE_GROUPS = [
@@ -52,6 +54,21 @@ const VARIATIONS = {
   ],
 };
 
+// Вариации из каталога: упражнения, у которых parent_slug указывает на это
+// упражнение (конструктор) либо variation_of — на его название (импорт заметок).
+// Статический список VARIATIONS нужен только как подсказка для пустого каталога:
+// он не знает, что тренер реально завёл в справочнике.
+const catalogVariations = (parent, catalog) => {
+  if (!parent) return [];
+  const slug = parent.slug || null;
+  const name = (parent.name || "").trim().toLowerCase();
+  return (catalog || []).filter((ex) => {
+    if (ex.id && ex.id === parent.id) return false;
+    if (slug && ex.parent_slug && ex.parent_slug === slug) return true;
+    return !!(name && (ex.variation_of || "").trim().toLowerCase() === name);
+  });
+};
+
 // Извлекаем ключевое слово для поиска вариаций
 const getVariationKey = (name) => {
   const n = (name || "").toLowerCase();
@@ -62,18 +79,28 @@ const getVariationKey = (name) => {
   return null;
 };
 
-const ExercisePickerModal = ({ onSelect, onClose }) => {
+const ExercisePickerModal = ({ onSelect, onClose, allowCreate = true }) => {
+  // Пикер живёт только пока открыт (родитель рендерит его по условию) —
+  // значит, на всё время жизни компонента навигация внизу лишняя.
+  useNavOverlay(true);
   const [catalog, setCatalog] = useState([]);
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState(null);
   const [showVariations, setShowVariations] = useState(null); // exercise that has variations
   const [pickedExercise, setPickedExercise] = useState(null); // final selected exercise
+  // Конструктор: тренер может создать упражнение, которого нет в справочнике,
+  // не выходя из выбора — с мышцами, синонимами и проверкой на дубль.
+  const [showConstructor, setShowConstructor] = useState(false);
 
   // Load catalog
-  useEffect(() => {
+  const reloadCatalog = () => {
     getExercises()
       .then((list) => setCatalog(list || []))
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    reloadCatalog();
   }, []);
 
   // Unique muscle groups from catalog
@@ -94,7 +121,12 @@ const ExercisePickerModal = ({ onSelect, onClose }) => {
     // Search filter
     if ((search || "").trim()) {
       const q = search.trim().toLowerCase();
-      list = list.filter((ex) => (ex.name || "").toLowerCase().includes(q));
+      // Ищем и по названию, и по синонимам: тренер набирает «становка» —
+      // находит «Становую тягу», потому что синоним сохранён в карточке.
+      list = list.filter((ex) =>
+        (ex.name || "").toLowerCase().includes(q)
+        || (ex.aliases || []).some((a) => (a || "").toLowerCase().includes(q))
+      );
     }
     // Category filter
     if (selectedCategory) {
@@ -107,12 +139,14 @@ const ExercisePickerModal = ({ onSelect, onClose }) => {
 
   const handleSelect = (ex) => {
     const varKey = getVariationKey(ex.name || "");
-    if (varKey && VARIATIONS[varKey]) {
+    const fromCatalog = catalogVariations(ex, catalog).length > 0;
+    if (fromCatalog || (varKey && VARIATIONS[varKey])) {
       // Show variations first
       setShowVariations(ex);
     } else {
       // Select directly
       onSelect({
+        id: ex.id || null,
         name: ex.name,
         slug: ex.slug,
         muscle_group: (ex.muscle_groups || [])[0] || null,
@@ -121,15 +155,37 @@ const ExercisePickerModal = ({ onSelect, onClose }) => {
   };
 
   const handleVariationSelect = (variation) => {
+    // Если вариация есть в каталоге (тренер завёл её через конструктор), она
+    // приходит со своим id/slug — тогда связываем карточку с ней, иначе история
+    // вариации слилась бы со статистикой базового упражнения.
+    // Вариация из статического списка в каталоге отсутствует: slug не передаём,
+    // но группу мышц родителя сохраняем, чтобы карточка дневника не осталась
+    // без группы и статистика не потеряла объём.
     onSelect({
+      id: variation.id || null,
       name: variation.name,
-      slug: null,
-      muscle_group: null,
+      slug: variation.slug || null,
+      muscle_group: (showVariations?.muscle_groups || [])[0] || null,
+      parent_slug: showVariations?.slug || null,
+    });
+  };
+
+  const handleCreated = (created) => {
+    setShowConstructor(false);
+    if (!created) return;
+    // Конструктор вернул либо новое упражнение, либо выбранное из справочника
+    // (когда тренер согласился, что это дубль) — оба варианта валидны.
+    onSelect({
+      id: created.id || null,
+      name: created.name,
+      slug: created.slug || null,
+      muscle_group: (created.muscle_groups || [])[0] || null,
     });
   };
 
   const handleDirectSelect = (ex) => {
     onSelect({
+      id: ex.id || null,
       name: ex.name,
       slug: ex.slug,
       muscle_group: (ex.muscle_groups || [])[0] || null,
@@ -139,7 +195,16 @@ const ExercisePickerModal = ({ onSelect, onClose }) => {
   // Show variations panel
   if (showVariations) {
     const varKey = getVariationKey(showVariations.name || "");
-    const vars = VARIATIONS[varKey] || [];
+    const fromCatalog = catalogVariations(showVariations, catalog);
+    const vars = fromCatalog.length
+      ? fromCatalog.map((ex) => ({
+        name: ex.name,
+        desc: (ex.muscle_groups || []).join(" · "),
+        equipment: ex.equipment || "",
+        id: ex.id,
+        slug: ex.slug,
+      }))
+      : (VARIATIONS[varKey] || []);
     return (
       <div className="ep-overlay" onClick={onClose} data-testid="ep-overlay">
         <div className="ep-modal" onClick={(e) => e.stopPropagation()}>
@@ -229,6 +294,15 @@ const ExercisePickerModal = ({ onSelect, onClose }) => {
             autoFocus
             data-testid="ep-search"
           />
+          {allowCreate ? (
+            <button
+              className="ep-create-btn"
+              onClick={() => setShowConstructor(true)}
+              data-testid="ep-create"
+            >
+              <Plus size={15} /> Создать
+            </button>
+          ) : null}
         </div>
 
         {/* Category chips */}
@@ -260,12 +334,26 @@ const ExercisePickerModal = ({ onSelect, onClose }) => {
         <div className="ep-list" data-testid="ep-list">
           {filtered.length === 0 ? (
             <div className="ep-empty">
-              {search ? "Ничего не найдено" : "Упражнения не загружены"}
+              {search ? (
+                <>
+                  Ничего не найдено по запросу «{search}».
+                  {allowCreate ? (
+                    <button
+                      className="ep-empty-create"
+                      onClick={() => setShowConstructor(true)}
+                      data-testid="ep-empty-create"
+                    >
+                      Создать «{search.trim()}»
+                    </button>
+                  ) : null}
+                </>
+              ) : "Упражнения не загружены"}
             </div>
           ) : (
             filtered.slice(0, 100).map((ex) => {
               const muscles = (ex.muscle_groups || []).slice(0, 3);
-              const hasVariations = !!getVariationKey(ex.name || "");
+              const hasVariations = !!getVariationKey(ex.name || "")
+                || catalogVariations(ex, catalog).length > 0;
               return (
                 <div
                   key={ex.id || ex.slug}
@@ -298,6 +386,14 @@ const ExercisePickerModal = ({ onSelect, onClose }) => {
           )}
         </div>
       </div>
+
+      {showConstructor ? (
+        <ExerciseConstructorModal
+          preset={search.trim() ? { name: search.trim() } : null}
+          onSaved={handleCreated}
+          onClose={() => { setShowConstructor(false); reloadCatalog(); }}
+        />
+      ) : null}
     </div>
   );
 };

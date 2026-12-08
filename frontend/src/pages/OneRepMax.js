@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, Calculator } from "lucide-react";
+import { ArrowLeft, Calculator } from "@/lib/tabler-icons";
 import { useBackButton } from "@/hooks/useTelegramUI";
 import { haptic } from "@/lib/platform";
 

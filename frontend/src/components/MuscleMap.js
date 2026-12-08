@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Zap, Flame } from "lucide-react";
+import { Zap, Flame } from "@/lib/tabler-icons";
 import { muscleLabel } from "@/lib/muscles";
 import MuscleFigure, { supportsWebGL } from "@/components/MuscleFigure";
 import { MuscleSilhouette } from "@/components/MuscleSilhouette";

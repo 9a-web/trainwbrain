@@ -784,6 +784,19 @@
 .no-plan-button:active {
   transform: scale(0.97);
 }
+.no-plan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+}
+.no-plan-button.ghost {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.82);
+  font-family: inherit;
+  cursor: pointer;
+}
 
 /* День отдыха */
 .rest-day-note {

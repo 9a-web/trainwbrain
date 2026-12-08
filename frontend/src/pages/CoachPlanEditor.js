@@ -2,8 +2,8 @@ import React, { useEffect, useState, useCallback } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
 import {
   ArrowLeft, Plus, Trash2, Pencil, X, Check, CalendarPlus, Dumbbell, Layers,
-} from "lucide-react";
-import { toast } from "sonner";
+} from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { useUser } from "@/context/UserContext";
 import {
   getCoachClientPlan, getUserById,
@@ -16,6 +16,8 @@ import ExerciseHistoryModal from "@/components/ExerciseHistoryModal";
 import { haptic, hapticNotify } from "@/lib/platform";
 import { useCapabilities } from "@/hooks/useCapabilities";
 import { useBackButton } from "@/hooks/useTelegramUI";
+// Редактор плана держит внизу липкую панель сохранения — навигация её прячет.
+import { NAV_MODES, useNavRouteMode } from "@/context/NavChromeContext";
 import "./Coach.css";
 
 const WEEKDAYS = [
@@ -275,6 +277,8 @@ export default function CoachPlanEditor() {
   const location = useLocation();
   const requestedWeek = location.state?.week;  // открыть редактор сразу на этой неделе
   useBackButton(true, () => navigate(`/coach/${aid}`));
+  // Режим объявляем до первых ранних выходов: хуки должны идти безусловно.
+  useNavRouteMode(NAV_MODES.HIDDEN);
   // Страховка: тренерские экраны доступны только в режиме тренера.
   const { loading: capsLoading, coachMode } = useCapabilities();
   useEffect(() => {

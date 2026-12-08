@@ -1,22 +1,33 @@
 /* TrainWithBrain PWA service worker.
    Strategy: network-first (so online users always get fresh content and
-   dev HMR keeps working), with an offline app-shell fallback from cache.
-   Never intercepts API, cross-origin, or dev-socket requests. */
+   dev HMR keeps working). HTML не кэшируется вообще: после деплоя старый
+   index.html может ссылаться на уже удалённый main.<oldhash>.js — это и даёт
+   «белый экран». Поэтому документ всегда идёт в сеть, а без сети показываем
+   понятное офлайн-сообщение вместо устаревшего shell. */
 
-const CACHE = "twb-cache-v3";
+const CACHE = "twb-cache-v5";
 const SHELL = [
-  "/",
-  "/index.html",
   "/manifest.json",
   "/TWBlogo.png",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
 ];
 
-/** Навигация и HTML — это «точка входа» в приложение: в index.html лежат
- *  имена хэшированных бандлов, и если отдать его из HTTP-кэша после деплоя,
- *  browser попросит уже удалённый main.<oldhash>.js и получит 404 — белый
- *  экран. Поэтому запрашиваем HTML мимо кэша (cache: "no-store"). */
+const OFFLINE_HTML = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TrainWithBrain — нет соединения</title>
+<style>html,body{margin:0;min-height:100%;background:#1C1C1C;color:#fff;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.card{max-width:340px;text-align:center}.t{font-size:19px;font-weight:700;margin:0 0 8px}
+.p{font-size:14px;line-height:1.5;color:rgba(255,255,255,.6);margin:0 0 18px}
+button{border:0;border-radius:12px;padding:12px 18px;font-size:15px;font-weight:700;
+background:linear-gradient(-20deg,#FF8A24,#FFD24A);color:#1c1c1c}</style></head>
+<body><div class="wrap"><div class="card"><p class="t">Нет соединения</p>
+<p class="p">Проверьте интернет и попробуйте ещё раз. Данные тренировок не потеряны.</p>
+<button onclick="location.reload()">Повторить</button></div></div></body></html>`;
+
+/** Навигация и HTML — «точка входа» в приложение. */
 const isDocument = (req, url) =>
   req.mode === "navigate" ||
   url.pathname === "/" ||
@@ -61,22 +72,29 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  const doc = isDocument(req, url);
+  // Документ — только сеть. Никаких закэшированных index.html.
+  if (isDocument(req, url)) {
+    event.respondWith(
+      fetch(req, { cache: "no-store" }).catch(
+        () =>
+          new Response(OFFLINE_HTML, {
+            status: 503,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          })
+      )
+    );
+    return;
+  }
 
   event.respondWith(
     (async () => {
       try {
-        const fresh = await fetch(req, doc ? { cache: "no-store" } : undefined);
-        // Хэшированные ассеты (/static/, /fonts/) неизменяемы — их кэшируем
-        // на диск, а вот HTML каждый раз свежий, копию держим только для офлайна.
+        const fresh = await fetch(req);
+        // Хэшированные ассеты (/static/, /fonts/) неизменяемы — кэшируем.
         const cache = await caches.open(CACHE);
         cache.put(req, fresh.clone()).catch(() => {});
         return fresh;
       } catch (err) {
-        if (doc) {
-          const shell = await caches.match("/index.html") || await caches.match("/");
-          if (shell) return shell;
-        }
         const cached = await caches.match(req);
         if (cached) return cached;
         throw err;

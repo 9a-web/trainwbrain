@@ -1,11 +1,16 @@
 import React, { useEffect, useState, useCallback, useRef } from "react";
+import { useNavigate } from "react-router-dom";
 import {
-  Check, X, WandSparkles, ChevronDown, CheckCircle2, Trash2, Plus, MessageSquareText, Pencil, Layers, RotateCcw, UserCog,
-} from "lucide-react";
+  Check, X, WandSparkles, ChevronDown, CheckCircle2, Trash2, Plus, MessageSquareText, Pencil, Layers, RotateCcw, UserCog, Scale, Sparkles,
+} from "@/lib/tabler-icons";
 import "./WorkoutView.css";
 import MuscleLiveMap from "./MuscleLiveMap";
 import Portal from "./Portal";
 import Collapse from "./Collapse";
+import CalibrationIndicator from "./CalibrationIndicator";
+import CalibrationModal from "./CalibrationModal";
+import { getCalibrationByExercise } from "@/api";
+import "./CalibrationIndicator.css";
 
 // ---------- helpers ----------
 export const fmtWeight = (w) => {
@@ -84,9 +89,16 @@ const SetRow = ({ idx, log, editable, onDone, onSkip, onCommit }) => {
 
   const state = log.done ? "done" : log.skipped ? "skipped" : "pending";
 
+  // Дроп-сет: подход идёт без отдыха после предыдущего, со сбросом веса.
+  // Помечаем ступени, чтобы атлет понимал, что это одна серия, а не ошибка.
+  const drop = log.drop === 1 ? 1 : log.drop === 2 ? 2 : 0;
+
   return (
-    <div className={`setrow setrow-${state}`} data-testid={`set-row-${idx}`}>
-      <span className="set-num">{idx + 1}</span>
+    <div className={`setrow setrow-${state}${drop ? " setrow-drop" : ""}`} data-testid={`set-row-${idx}`}>
+      <span className="set-num">
+        {drop === 2 ? <span className="set-drop-ico" aria-hidden="true">↳</span> : null}
+        {idx + 1}
+      </span>
       <div className="set-fields">
         <input
           className="set-input"
@@ -308,11 +320,24 @@ const ForecastChart = ({ series, currentWeek }) => {
 };
 
 // ---------- строки подходов с диффом (карандаш/зачёркивание) ----------
-const PlanRows = ({ sets, planSets, weightType }) => (
+const PlanRows = ({ sets, planSets, weightType, notes }) => (
   <>
+    {notes ? (
+      // Заметка тренера к упражнению. Бэкенд отдаёт её давно
+      // (server.py: `row["notes"]`, поле ProgramExercise.notes), а клиент её
+      // не показывал: тренер писал «Комментарий для спортсмена» и был уверен,
+      // что клиент это видит. Данные уже есть — их нужно только вывести.
+      <div className="ex-plan-notes" data-testid="ex-plan-notes">
+        <span className="ex-plan-notes-label">Тренер:</span>
+        <span className="ex-plan-notes-text">{notes}</span>
+      </div>
+    ) : null}
     <div className="ex-plan-label">План:</div>
     {diffSets(sets, planSets).map((s, i) => (
-      <div className={`ex-plan-row ${s._state === "deleted" ? "ex-plan-deleted" : ""}`} key={i}>
+      <div
+        className={`ex-plan-row ${s._state === "deleted" ? "ex-plan-deleted" : ""}${s.drop ? " ex-plan-drop" : ""}`}
+        key={i}
+      >
         {s.weight !== null && s.weight !== undefined ? (
           <span className="ex-plan-weight">{fmtWeight(s.weight)}кг</span>
         ) : weightType === "bodyweight" ? (
@@ -333,6 +358,17 @@ const PlanRows = ({ sets, planSets, weightType }) => (
         {s._state === "edited" ? (
           <Pencil size={12} className="ex-plan-edit-ico" aria-label="изменён" />
         ) : null}
+        {s.drop ? (
+          <span
+            className={`ex-drop-badge ${s.drop === 2 ? "cont" : "start"}`}
+            title={s.drop === 1
+              ? "Дроп-сет: с этого подхода начинается сброс веса"
+              : "Дроп-сет: продолжение серии без отдыха"}
+            data-testid={`plan-drop-${i}`}
+          >
+            {s.drop === 1 ? "дроп" : "↳ без отдыха"}
+          </span>
+        ) : null}
       </div>
     ))}
   </>
@@ -341,7 +377,7 @@ const PlanRows = ({ sets, planSets, weightType }) => (
 // ---------- карточка упражнения ----------
 // Открытая карточка — одна на весь экран: состоянием управляет WorkoutView,
 // поэтому раскрытие карточки автоматически сворачивает предыдущую.
-const ExerciseCard = ({ ex, isPreview, onAction, onEdit, onSetLog, mode = "athlete", finished = false, readOnly = false, forecast, currentWeek, planSets, isOpen = false, onToggle }) => {
+const ExerciseCard = ({ ex, isPreview, onAction, onEdit, onSetLog, mode = "athlete", finished = false, readOnly = false, forecast, currentWeek, planSets, isOpen = false, onToggle, calibration = null, onCalibrate = null }) => {
   const meta = STATUS_META[ex.status] || STATUS_META.pending;
   const isActive = !isPreview && ex.status === "in_progress";
   const isFinishedCard = !isPreview && (ex.status === "done" || ex.status === "skipped");
@@ -404,6 +440,12 @@ const ExerciseCard = ({ ex, isPreview, onAction, onEdit, onSetLog, mode = "athle
               <span className="ex-comment-flag" title="Есть комментарий тренеру" data-testid={`comment-flag-${ex.order}`}>
                 <MessageSquareText size={12} />
               </span>
+            ) : null}
+            {calibration && onCalibrate ? (
+              <CalibrationIndicator
+                calibration={calibration}
+                onClick={(e) => { e.stopPropagation(); onCalibrate(ex); }}
+              />
             ) : null}
           </span>
         </div>
@@ -494,7 +536,7 @@ const ExerciseCard = ({ ex, isPreview, onAction, onEdit, onSetLog, mode = "athle
           <div className="ex-acc-body">
             {ex.sets_scheme && ex.sets_scheme.length > 0 ? (
               <div className="ex-plan">
-                <PlanRows sets={ex.sets_scheme} planSets={planSets} weightType={ex.weight_type} />
+                <PlanRows sets={ex.sets_scheme} planSets={planSets} weightType={ex.weight_type} notes={ex.notes} />
               </div>
             ) : (
               <div className="ex-acc-rec"><b>4 подхода</b></div>
@@ -510,7 +552,7 @@ const ExerciseCard = ({ ex, isPreview, onAction, onEdit, onSetLog, mode = "athle
                   onSetLog={onSetLog}
                 />
               ) : (
-                <PlanRows sets={ex.sets_scheme} planSets={planSets} weightType={ex.weight_type} />
+                <PlanRows sets={ex.sets_scheme} planSets={planSets} weightType={ex.weight_type} notes={ex.notes} />
               )}
               <div className="ex-meta">
                 <div className="ex-meta-row">Тоннаж: <b>{ex.tonnage}кг</b></div>
@@ -657,9 +699,16 @@ const EditExerciseModal = ({ ex, onClose, onSave }) => {
 
 // ---------- основной вид тренировки ----------
 const WorkoutView = ({ view, isPreview = false, paused = false, mode = "athlete", readOnly = false, onAction, onEditSave, onSetLog, forecastBySlug = {}, currentWeek, planSetsByOrder = {} }) => {
+  const navigate = useNavigate();
   const [, setNow] = useState(() => Date.now());
   const [editing, setEditing] = useState(null);
   const [accOpen, setAccOpen] = useState(false);
+
+  // Калибровка: кэш slug -> точка, модалка
+  const [calibrations, setCalibrations] = useState({});
+  const [calibrationEx, setCalibrationEx] = useState(null);
+  const [calibrationOpen, setCalibrationOpen] = useState(false);
+  const calibrationsLoadedRef = useRef({});
 
   // Активное (без пауз) время тренировки. Бэкенд пауз не отдаёт, поэтому
   // копим его локально дельтами — пауза замораживает счётчик, продолжение нет.
@@ -748,6 +797,34 @@ const WorkoutView = ({ view, isPreview = false, paused = false, mode = "athlete"
   useEffect(() => {
     setLogGuardRef.current.clear();
   }, [view.id]);
+
+  // Загрузка калибровок для упражнений сессии (только coach-режим: бейдж и калибровка)
+  useEffect(() => {
+    if (mode !== "coach" || isPreview) return;
+    const slugs = [...new Set(
+      (view.exercises || []).map((e) => e.exercise_slug).filter(Boolean)
+    )];
+    if (!slugs.length) return;
+    for (const slug of slugs) {
+      if (calibrationsLoadedRef.current[slug]) continue;
+      calibrationsLoadedRef.current[slug] = true;
+      getCalibrationByExercise(slug)
+        .then((point) => {
+          if (point) setCalibrations((prev) => ({ ...prev, [slug]: point }));
+        })
+        .catch(() => {});
+    }
+  }, [mode, isPreview, view.exercises]);
+
+  const handleCalibrate = useCallback((ex) => {
+    setCalibrationEx(ex);
+    setCalibrationOpen(true);
+  }, []);
+
+  const handleCalibrationClose = useCallback(() => {
+    setCalibrationOpen(false);
+    setCalibrationEx(null);
+  }, []);
 
   // Стартовое значение счётчика — из серверной статистики (когда сессия
   // открыта заново); дальше копим активное время локально.
@@ -866,6 +943,18 @@ const WorkoutView = ({ view, isPreview = false, paused = false, mode = "athlete"
         </div>
       </div>
 
+      {/* ИИ-Оракул: спросить про рекорд/восстановление, не выходя из тренировки.
+          Session id пробрасываем, чтобы Оракул работал именно в этом контексте. */}
+      {!isPreview && status === "in_progress" && view.id && (
+        <button
+          className="wv-oracle-entry"
+          onClick={() => navigate(`/ai/oracle?session=${encodeURIComponent(view.id)}`)}
+          data-testid="workout-oracle-entry"
+        >
+          <Sparkles size={15} /> Спросить ИИ-Оракула про эту тренировку
+        </button>
+      )}
+
       {/* Список основных упражнений */}
       <div className="wv-exercises" data-testid="day-exercises">
         {mainExs.map((ex) => {
@@ -897,6 +986,8 @@ const WorkoutView = ({ view, isPreview = false, paused = false, mode = "athlete"
                       planSets={planSetsByOrder[ssEx.order]}
                       isOpen={openOrder === ssEx.order}
                       onToggle={toggleCard}
+                      calibration={calibrations[ssEx.exercise_slug]}
+                      onCalibrate={mode === "coach" ? handleCalibrate : null}
                     />
                     {!isLastInSuperset(idx) && (
                       <div className="wv-superset-arrow" data-testid={`superset-arrow-${idx}`}>
@@ -932,6 +1023,8 @@ const WorkoutView = ({ view, isPreview = false, paused = false, mode = "athlete"
               planSets={planSetsByOrder[ex.order]}
               isOpen={openOrder === ex.order}
               onToggle={toggleCard}
+              calibration={calibrations[ex.exercise_slug]}
+              onCalibrate={mode === "coach" ? handleCalibrate : null}
             />
           );
         })}
@@ -968,6 +1061,8 @@ const WorkoutView = ({ view, isPreview = false, paused = false, mode = "athlete"
                   planSets={planSetsByOrder[ex.order]}
                   isOpen={openOrder === ex.order}
                   onToggle={toggleCard}
+                  calibration={calibrations[ex.exercise_slug]}
+                  onCalibrate={mode === "coach" ? handleCalibrate : null}
                 />
               ))}
             </div>
@@ -1001,6 +1096,15 @@ const WorkoutView = ({ view, isPreview = false, paused = false, mode = "athlete"
 
       {editing ? (
         <EditExerciseModal ex={editing} onClose={() => setEditing(null)} onSave={handleSave} />
+      ) : null}
+
+      {calibrationOpen && calibrationEx ? (
+        <CalibrationModal
+          open={calibrationOpen}
+          onClose={handleCalibrationClose}
+          exercise={calibrationEx}
+          athleteId={mode === "coach" ? view.athlete_telegram_id : undefined}
+        />
       ) : null}
     </div>
   );

@@ -210,7 +210,16 @@ async def exchange_google_code(code: str, redirect_uri: str, client_id: str, cli
 # Indexes
 # ---------------------------------------------------------------------------
 async def ensure_auth_indexes(db) -> None:
-    await db.users.create_index("email", unique=True, sparse=True)
+    # NB: та же схема, что в seed.ensure_indexes — sparse-unique по email не
+    # пропускает несколько документов с `email: null` (telegram/placeholder
+    # клиенты), поэтому уникальность ограничена строковыми адресами.
+    try:
+        await db.users.create_index(
+            "email", unique=True,
+            partialFilterExpression={"email": {"$type": "string"}},
+        )
+    except Exception:
+        pass
     await db.user_sessions.create_index("session_token", unique=True)
     await db.user_sessions.create_index("telegram_id")
     # TTL: сессии удаляются автоматически (expires_at пишется как BSON Date).

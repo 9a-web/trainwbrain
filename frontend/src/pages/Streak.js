@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, Check, Trophy, Dumbbell, Target, Flame, CalendarDays, ChevronDown } from "lucide-react";
+import { ArrowLeft, Check, Trophy, Dumbbell, Target, Flame, CalendarDays, ChevronDown } from "@/lib/tabler-icons";
 import { useUser } from "@/context/UserContext";
 import { useBackButton } from "@/hooks/useTelegramUI";
 import { getStreakData } from "@/api";

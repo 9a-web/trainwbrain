@@ -1,0 +1,651 @@
+<!doctype html><html><head><meta charset="utf-8">
+<style>
+:root{--twb-nav-space:calc(86px + env(safe-area-inset-bottom,0px));}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+html,body{margin:0;height:100%;}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  background:#101014;
+  background-image:radial-gradient(120% 80% at 50% 0%,#1b2733 0%,#0d0d10 60%);
+  color:#fff;
+  height:844px;width:390px;overflow:hidden;position:relative;
+}
+/* имитация навигации, над которой висит кружок */
+.nav{position:fixed;left:0;right:0;bottom:0;height:86px;background:#16161a;border-top:1px solid rgba(255,255,255,.08);display:flex;align-items:center;justify-content:space-around;color:rgba(255,255,255,.5);font-size:11px;}
+.nav span{display:grid;gap:4px;place-items:center}
+.nav i{display:block;width:18px;height:18px;border-radius:5px;background:rgba(255,255,255,.22)}
+.phone{position:absolute;inset:0}
+/* ==========================================================================
+   Нижний кружок — центр фоновых задач.
+
+   Свёрнуто: оранжевый круг 48 px над нижним меню с кольцом прогресса.
+   Раскрыто: карточка со списком задач; у каждой строки свой тон фазы.
+
+   Позиционирование сознательно оставлено прежним (см. комментарий у .twb-job):
+   оно выверено с NavChromeContext, и любая «своя» копия высоты панели
+   разъезжается с реальной навигацией.
+
+   Производительность: анимируются только transform и opacity. Кольцо
+   прогресса — conic-gradient по переменной, поэтому «заливка» не требует
+   анимации width и не вызывает пересчёт layout на каждом кадре.
+   ========================================================================== */
+
+:root {
+  /* оранжевый акцент приложения */
+  --twb-job-accent: #ff8a24;
+  --twb-job-accent-2: #ff6b00;
+  --twb-job-surface: #1f1f1f;
+  --twb-job-border: rgba(255, 255, 255, 0.08);
+}
+
+/* ---------- якорь ---------- */
+.twb-job {
+  position: fixed;
+  /* Раньше здесь жила приватная копия высоты панели (96/92/88px по
+     медиазапросам) — она не совпадала с реальной панелью и не знала, что
+     панель уезжает. Теперь кружок стоит ровно над живой навигацией:
+     --twb-nav-space публикует NavChromeContext и обнуляет его на экранах,
+     где панели нет (тогда кружок опускается к самому низу).
+     safe-area в токене уже учтена — прибавлять --twb-nav-safe не нужно.
+     Фолбэк — просто 86px: сам токен объявлен в :root у TabBar.css как
+     calc(86px + safe-area), поэтому вложенный calc здесь не нужен (и именно
+     он ломал минификатор postcss-calc). Если токена нет вообще, значит нет
+     и панели — тогда safe-area прибавлять всё равно не к чему. */
+  bottom: calc(var(--twb-nav-space, 86px) + var(--twb-job-lift, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9999;
+
+  /* Размер задаёт только сам кружок: карточка выезжает поверх страницы,
+     поэтому резать её по границам якоря нельзя. */
+  width: 48px;
+  height: 48px;
+}
+
+/* Иммерсивный экран (чат Оракула, дневник, конструктор) прячет навигацию, и
+   --twb-nav-space там обнуляется — кружок садился ровно на композер и
+   закрывал поле ввода. На таком экране низ занят не панелью, а полем ввода,
+   поэтому поднимаем кружок над ним. */
+html[data-nav-mode="hidden"] .twb-job {
+  --twb-job-lift: 96px;
+}
+
+/* ---------- свёрнутый кружок = кнопка ---------- */
+.twb-job-toggle {
+  all: unset;
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  cursor: pointer;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background:
+    radial-gradient(
+      circle at 50% 30%,
+      rgba(255, 255, 255, 0.16),
+      transparent 62%
+    ),
+    linear-gradient(160deg, var(--twb-job-accent), var(--twb-job-accent-2));
+  box-shadow:
+    0 0 0 1px rgba(255, 138, 36, 0.16),
+    0 10px 26px -12px rgba(255, 107, 0, 0.6),
+    0 4px 14px -6px rgba(0, 0, 0, 0.6);
+  color: #1a1206;
+  -webkit-tap-highlight-color: transparent;
+  /* Нажатие «вжимает» кружок transform'ом — это не влияет на layout.
+     Других анимируемых свойств у кружка нет: ни width, ни height, ни
+     box-shadow (перерисовка большой тени каждый кадр — лишний расход). */
+  transition: transform 180ms cubic-bezier(0.19, 1.02, 0.34, 1);
+}
+.twb-job-toggle:active {
+  transform: scale(0.94);
+}
+.twb-job-toggle:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 3px;
+}
+/* Все задачи завершены — кружок спокойнее, чтобы не звал к действию.
+   Ошибки сюда не попадают: у них свой красный акцент (см. .has-error). */
+.twb-job-toggle.is-idle {
+  background:
+    radial-gradient(
+      circle at 50% 30%,
+      rgba(255, 255, 255, 0.1),
+      transparent 62%
+    ),
+    linear-gradient(160deg, rgba(255, 138, 36, 0.9), rgba(255, 107, 0, 0.85));
+}
+.twb-job-toggle.has-error {
+  box-shadow:
+    0 0 0 1px rgba(255, 92, 92, 0.3),
+    0 10px 26px -12px rgba(255, 92, 92, 0.5),
+    0 4px 14px -6px rgba(0, 0, 0, 0.6);
+}
+
+/* ---------- кольцо прогресса ---------- */
+.twb-job-orb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  color: #201406;
+}
+
+/* Кольцо-«прогресс» — только когда есть что показывать кольцом: известен
+   процент или все задачи завершены. Технику задаёт компонент классом
+   has-ring, поэтому здесь нет условий на статусы.
+   conic-gradient записывается в переменную из компонента (--twb-job-ring),
+   маска вырезает середину — получается дуга, а не залитый диск. */
+.twb-job-orb.has-ring::before {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: conic-gradient(
+    from -90deg,
+    rgba(32, 20, 6, 0.85) 0deg,
+    rgba(32, 20, 6, 0.85) var(--twb-job-ring, 0deg),
+    rgba(255, 255, 255, 0.28) var(--twb-job-ring, 0deg),
+    rgba(255, 255, 255, 0.28) 360deg
+  );
+  -webkit-mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - 3px),
+    #000 calc(100% - 3px)
+  );
+  mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - 3px),
+    #000 calc(100% - 3px)
+  );
+}
+
+/* Задача в очереди: сервер ещё не начал работу. Кольцо дышит (opacity),
+   а не бежит — движение означало бы «уже считает». */
+.twb-job-orb.is-pulsing::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 3px solid rgba(32, 20, 6, 0.55);
+  animation: twb-job-pulse 1.7s ease-in-out infinite;
+}
+
+@keyframes twb-job-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Нет процента (модель «думает») — бегущая дуга вместо заливки. */
+.twb-job-orb.is-spinning::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 3px solid transparent;
+  border-top-color: rgba(32, 20, 6, 0.85);
+  border-right-color: rgba(32, 20, 6, 0.45);
+  animation: twb-job-spin 1s linear infinite;
+}
+
+@keyframes twb-job-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Число задач вместо иконки, когда их несколько. */
+.twb-job-count {
+  font-size: 14px;
+  font-weight: 750;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+/* «+N» в правом нижнем углу кружка. */
+.twb-job-rest {
+  position: absolute;
+  right: -6px;
+  bottom: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3px;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: #1f1f1f;
+  border: 1px solid rgba(255, 138, 36, 0.55);
+  /* Тёмное кольцо отделяет бейдж от оранжевого круга: без него «+4»
+     сливается с подложкой кнопки и читается как часть цифры. */
+  box-shadow: 0 0 0 2px rgba(16, 16, 18, 0.92);
+  color: var(--twb-job-accent);
+  font-size: 9.5px;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Красная точка ошибки в углу кружка. */
+.twb-job-dot {
+  position: absolute;
+  right: -1px;
+  top: -1px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ff5c5c;
+  box-shadow: 0 0 0 2px rgba(31, 31, 31, 0.95);
+}
+
+/* Только для диктора: счётчик задач (aria-live на нём по спеке). */
+.twb-job-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------- затемнение (не перехватывает события) ---------- */
+.twb-job-scrim {
+  position: fixed;
+  inset: 0;
+  /* Над контентом страницы, но под кружком (у .twb-job z-index 9999).
+     z-index: -1 здесь нельзя: у body свой контекст наложения, и слой
+     проваливался под фон страницы — затемнения не было видно вообще. */
+  z-index: 9998;
+  background: rgba(0, 0, 0, 0.32);
+  opacity: 0;
+  pointer-events: none;
+  /* Карточка и затемнение появляются мгновенно: ждать анимацию перед
+     возможностью тапнуть по строке — лишнее трение. */
+  animation: twb-job-fade 160ms ease forwards;
+}
+
+@keyframes twb-job-fade {
+  to {
+    opacity: 1;
+  }
+}
+
+/* ---------- раскрытая карточка ---------- */
+.twb-job-card {
+  position: absolute;
+  left: 50%;
+  bottom: 60px;
+  width: min(340px, calc(100vw - 28px));
+  box-sizing: border-box;
+  padding: 10px 10px 8px;
+  border: 1px solid var(--twb-job-border);
+  border-radius: 18px;
+  background: var(--twb-job-surface);
+  box-shadow:
+    0 24px 60px -20px rgba(0, 0, 0, 0.85),
+    0 0 0 1px rgba(255, 138, 36, 0.1);
+  /* Появление — только transform/opacity: высота карточки зависит от числа
+     строк, и анимация height дёргала бы весь список на каждом обновлении
+     статуса. */
+  transform: translateX(-50%);
+  animation: twb-job-card-in 200ms cubic-bezier(0.19, 1.02, 0.34, 1) both;
+}
+
+@keyframes twb-job-card-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+}
+
+.twb-job-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 8px;
+}
+
+.twb-job-head-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+
+.twb-job-head-close {
+  all: unset;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  cursor: pointer;
+  color: rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.06);
+  transition:
+    color 160ms ease,
+    background 160ms ease;
+}
+.twb-job-head-close:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.14);
+}
+.twb-job-head-close:focus-visible {
+  outline: 2px solid var(--twb-job-accent);
+  outline-offset: 1px;
+}
+
+/* ---------- список задач ---------- */
+.twb-job-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  /* Ровно 4 строки видно (строка ≈ 64px + 2px отступ), дальше — скролл
+     внутри карточки, чтобы карточка не росла на весь экран.
+     overscroll-behavior не даёт прокрутке списка «протекать» на страницу
+     под ним: иначе на iOS прокрутка списка утаскивала бы весь экран. */
+  max-height: 264px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  /* Строки разной высоты (2 строки у live и error, 1 у остальных), поэтому
+     на границе max-height строка почти всегда режется посередине текста.
+     Обрезка «по живому» читается как поломка вёрстки, поэтому гасим низ
+     списка: полустёртая строка выглядит как «дальше продолжение», и это
+     честный сигнал, что список прокручивается. Когда строк мало и скролла
+     нет, градиент приходится на нижний padding (10px) и не виден вообще. */
+  /* Без нижнего padding: обрезка контента в скролл-контейнере происходит по
+     padding-box, поэтому «лишние» 12px только отодвигали затухание от края —
+     обрезанная строка успевала показаться на полной яркости («текст-призрак»
+     над разделителем подвала). */
+  padding-bottom: 0;
+  /* Затухание широкое (26px ≈ две строки текста): узкая полоска в 14px
+     оставляла «верхушки букв» — обрезка всё равно читалась как поломка. */
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 0,
+    #000 calc(100% - 26px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0,
+    #000 calc(100% - 26px),
+    transparent 100%
+  );
+}
+.twb-job-list::-webkit-scrollbar {
+  display: none;
+}
+
+.twb-job-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 8px 11px;
+  border-radius: 12px;
+  /* Тон строки: цвет задаётся data-tone, чтобы компонент не выбирал цвета.
+     Значения по умолчанию — оранжевый акцент (фаза running). */
+  --twb-tone: #ff8a24;
+  --twb-tone-soft: rgba(255, 138, 36, 0.14);
+  --twb-tone-strong: rgba(255, 138, 36, 0.24);
+}
+.twb-job-row + .twb-job-row {
+  margin-top: 2px;
+}
+.twb-job-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+/* Тона фаз. Цвет и «подложка» под иконкой/кнопкой заданы явными rgba, а не
+   color-mix: color-mix не поддерживается старыми WebView, в которых живут
+   Telegram-клиенты, а приложение открывается именно там. */
+.twb-job-row[data-tone="done"] {
+  --twb-tone: #35d07f;
+  --twb-tone-soft: rgba(53, 208, 127, 0.15);
+  --twb-tone-strong: rgba(53, 208, 127, 0.26);
+}
+.twb-job-row[data-tone="error"] {
+  --twb-tone: #ff5c5c;
+  --twb-tone-soft: rgba(255, 92, 92, 0.15);
+  --twb-tone-strong: rgba(255, 92, 92, 0.26);
+}
+.twb-job-row[data-tone="neutral"] {
+  --twb-tone: rgba(255, 255, 255, 0.68);
+  --twb-tone-soft: rgba(255, 255, 255, 0.08);
+  --twb-tone-strong: rgba(255, 255, 255, 0.16);
+}
+/* «Нет связи» — это не работа, а её отсутствие. Тон приглушённо-серый:
+   янтарный совпадал с live/indeterminate, и сбой читался как «всё идёт». */
+.twb-job-row[data-tone="stale"] {
+  --twb-tone: rgba(255, 255, 255, 0.55);
+  --twb-tone-soft: rgba(255, 255, 255, 0.08);
+  --twb-tone-strong: rgba(255, 255, 255, 0.16);
+}
+.twb-job-row[data-tone="live"],
+.twb-job-row[data-tone="indeterminate"] {
+  --twb-tone: #ffb020;
+  --twb-tone-soft: rgba(255, 176, 32, 0.15);
+  --twb-tone-strong: rgba(255, 176, 32, 0.26);
+}
+.twb-job-row[data-tone="queued"] {
+  --twb-tone: rgba(255, 138, 36, 0.85);
+  --twb-tone-soft: rgba(255, 138, 36, 0.12);
+  --twb-tone-strong: rgba(255, 138, 36, 0.22);
+}
+/* running / по умолчанию — оранжевый акцент (см. базовый .twb-job-row). */
+
+.twb-job-row-icon {
+  flex: 0 0 26px;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  margin-top: 1px;
+  border-radius: 9px;
+  color: var(--twb-tone);
+  background: var(--twb-tone-soft);
+}
+
+.twb-job-row-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.twb-job-row-title {
+  /* Заголовок и статус не должны дёргать строку: фиксированная высота
+     строки и ellipsis держат список ровным при смене статуса. */
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 16px;
+  letter-spacing: -0.01em;
+  color: #fff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.twb-job-row-label {
+  font-size: 11.5px;
+  line-height: 15px;
+  color: rgba(255, 255, 255, 0.72);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Длинный текст — две строки с обрезкой: «мысли» модели (live) и причина
+   отказа (error). Причина ошибки в одну строку обрезалась на «ИИ-сервис
+   недоступен — попро…», и пользователь не понимал, что случилось. */
+.twb-job-row-label.is-long {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.twb-job-row-detail {
+  font-size: 10.5px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+  /* 0.55, а не 0.42: при 10.5 px полупрозрачный серый на #1f1f1f давал
+     контраст ~4:1 — ниже AA. Теперь ~5.5:1 и строка читается на улице. */
+  color: rgba(255, 255, 255, 0.55);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.twb-job-row-action {
+  all: unset;
+  flex: 0 0 auto;
+  margin-top: 2px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--twb-tone);
+  background: var(--twb-tone-soft);
+  transition:
+    background 160ms ease,
+    transform 160ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.twb-job-row-action:hover {
+  background: var(--twb-tone-strong);
+}
+.twb-job-row-action:active {
+  transform: scale(0.95);
+}
+.twb-job-row-action:focus-visible {
+  outline: 2px solid var(--twb-tone);
+  outline-offset: 1px;
+}
+
+/* ---------- полоса прогресса внизу строки ---------- */
+.twb-job-row-bar {
+  position: absolute;
+  left: 43px;
+  right: 8px;
+  bottom: 4px;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+}
+.twb-job-row-bar i {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--twb-job-accent-2), var(--twb-tone));
+  /* Заливка рисуется scaleX, а не width: только compositor, без layout. */
+  transform-origin: left center;
+  transition: transform 500ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Процент неизвестен — бегущий сегмент (тоже transform). */
+.twb-job-row-bar.is-moving i {
+  width: 34%;
+  animation: twb-job-indeterminate 1.3s ease-in-out infinite;
+}
+
+@keyframes twb-job-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+/* ---------- подвал ---------- */
+.twb-job-foot {
+  all: unset;
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px 0 4px;
+  box-sizing: border-box;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  text-align: center;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 650;
+  /* Тот же порог читаемости, что и у подписи строки. */
+  color: rgba(255, 255, 255, 0.62);
+  transition: color 160ms ease;
+}
+.twb-job-foot:hover {
+  color: #fff;
+}
+.twb-job-foot:focus-visible {
+  outline: 2px solid var(--twb-job-accent);
+  outline-offset: 1px;
+  border-radius: 8px;
+}
+
+/* ---------- доступность: без движения ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .twb-job-toggle,
+  .twb-job-orb::before,
+  .twb-job-row-action,
+  .twb-job-row-bar i {
+    transition: none;
+  }
+  .twb-job-orb.is-pulsing::after,
+  .twb-job-orb.is-spinning::after,
+  .twb-job-row-bar.is-moving i,
+  .twb-job-card,
+  .twb-job-scrim {
+    animation: none;
+  }
+  /* Кадры анимации были единственным местом, где задавался opacity: без
+     анимации слой остался бы невидимым. */
+  .twb-job-card,
+  .twb-job-scrim {
+    opacity: 1;
+  }
+  /* Кольцо остаётся числом, а не вращением. */
+  .twb-job-orb.is-spinning::after {
+    border-top-color: rgba(32, 20, 6, 0.7);
+    border-right-color: rgba(32, 20, 6, 0.7);
+    border-bottom-color: rgba(32, 20, 6, 0.7);
+  }
+}
+
+</style></head>
+<body>
+<div class="phone">
+  <div style="padding:24px 20px;font-size:22px;font-weight:700">Доброе утро, Артём!</div>
+  <div style="margin:0 20px;height:120px;border-radius:18px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.07)"></div>
+  <div class="nav"><span><i></i>Главная</span><span><i></i>Тренер</span><span><i></i>Профиль</span></div>
+  <span class="twb-job-scrim" aria-hidden="true"></span><div class="twb-job is-open" data-testid="bg-floater" data-open="1" data-count="7" data-active="3"><button type="button" class="twb-job-toggle has-error" aria-expanded="true" aria-label="Фоновые задачи: 3 выполняются, 1 с ошибкой, 1 без связи, 1 завершена, 1 отменена, 43 %. Свернуть список задач" aria-controls="twb-job-card"><span class="twb-job-orb has-ring" style="--twb-job-ring: 154.8deg;" aria-hidden="true"><span class="twb-job-count">3</span><span class="twb-job-rest" aria-hidden="true">+4</span><span class="twb-job-dot"></span></span></button><span class="twb-job-sr" aria-live="polite" aria-atomic="true">Активных задач: 3, 43 %</span><div class="twb-job-card" id="twb-job-card" role="dialog" aria-modal="false" aria-label="Фоновые задачи: 7"><div class="twb-job-head"><span class="twb-job-head-title">Фоновые задачи · 7</span><button type="button" class="twb-job-head-close" aria-label="Свернуть список задач"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tabler-icon tabler-icon-x"><path d="M18 6l-12 12"></path><path d="M6 6l12 12"></path></svg></button></div><ul class="twb-job-list"><li class="twb-job-row" data-job-row="1" data-job-kind="oracle" data-job-phase="live" data-tone="live"><span class="twb-job-row-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tabler-icon tabler-icon-sparkles" aria-hidden="true"><path d="M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2m0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2m-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6"></path></svg></span><span class="twb-job-row-copy"><span class="twb-job-row-title">ИИ-Оракул</span><span class="twb-job-row-label is-long">Сверяюсь с данными приложения…</span><span class="twb-job-row-detail">думает 19 с</span></span><button type="button" class="twb-job-row-action" aria-label="Открыть: ИИ-Оракул, выполняется">Открыть</button><span class="twb-job-row-bar is-moving" aria-hidden="true" data-indeterminate="1"><i></i></span></li><li class="twb-job-row" data-job-row="1" data-job-kind="generate" data-job-phase="running" data-tone="running"><span class="twb-job-row-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tabler-icon tabler-icon-wand" aria-hidden="true"><path d="M6 21l15 -15l-3 -3l-15 15l3 3"></path><path d="M15 6l3 3"></path><path d="M9 3a2 2 0 0 0 2 2a2 2 0 0 0 -2 2a2 2 0 0 0 -2 -2a2 2 0 0 0 2 -2"></path><path d="M19 13a2 2 0 0 0 2 2a2 2 0 0 0 -2 2a2 2 0 0 0 -2 -2a2 2 0 0 0 2 -2"></path></svg></span><span class="twb-job-row-copy"><span class="twb-job-row-title">Генерация программы</span><span class="twb-job-row-label">Строим недели и дни…</span><span class="twb-job-row-detail">43% · 17 с</span></span><button type="button" class="twb-job-row-action" aria-label="Открыть: Генерация программы, выполняется">Открыть</button><span class="twb-job-row-bar" aria-hidden="true" data-indeterminate="0"><i style="transform: scaleX(0.43);"></i></span></li><li class="twb-job-row" data-job-row="1" data-job-kind="diary_weekly" data-job-phase="queued" data-tone="queued"><span class="twb-job-row-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tabler-icon tabler-icon-chart-bar" aria-hidden="true"><path d="M3 13a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -6"></path><path d="M15 9a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v10a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -10"></path><path d="M9 5a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -14"></path><path d="M4 20h14"></path></svg></span><span class="twb-job-row-copy"><span class="twb-job-row-title">Разбор недели</span><span class="twb-job-row-label">В очереди</span><span class="twb-job-row-detail">ожидает старта · 13 с</span></span><button type="button" class="twb-job-row-action" aria-label="Открыть: Разбор недели, в очереди">Открыть</button></li><li class="twb-job-row" data-job-row="1" data-job-kind="notes_import" data-job-phase="error" data-tone="error"><span class="twb-job-row-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tabler-icon tabler-icon-file-text" aria-hidden="true"><path d="M14 3v4a1 1 0 0 0 1 1h4"></path><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2"></path><path d="M9 9l1 0"></path><path d="M9 13l6 0"></path><path d="M9 17l6 0"></path></svg></span><span class="twb-job-row-copy"><span class="twb-job-row-title">Разбор заметок</span><span class="twb-job-row-label is-long">Модель недоступна</span><span class="twb-job-row-detail">ошибка · 35 с назад</span></span><button type="button" class="twb-job-row-action" aria-label="Повторить: Разбор заметок, ошибка">Повторить</button></li><li class="twb-job-row" data-job-row="1" data-job-kind="parse" data-job-phase="stale" data-tone="stale"><span class="twb-job-row-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tabler-icon tabler-icon-file-text" aria-hidden="true"><path d="M14 3v4a1 1 0 0 0 1 1h4"></path><path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2"></path><path d="M9 9l1 0"></path><path d="M9 13l6 0"></path><path d="M9 17l6 0"></path></svg></span><span class="twb-job-row-copy"><span class="twb-job-row-title">Разбор программы</span><span class="twb-job-row-label">Нет связи с задачей</span><span class="twb-job-row-detail">последний ответ 12 мин назад</span></span><button type="button" class="twb-job-row-action" aria-label="Скрыть: Разбор программы, нет связи">Скрыть</button></li><li class="twb-job-row" data-job-row="1" data-job-kind="cardio_parse" data-job-phase="done" data-tone="done"><span class="twb-job-row-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tabler-icon tabler-icon-activity" aria-hidden="true"><path d="M3 12h4l3 8l4 -16l3 8h4"></path></svg></span><span class="twb-job-row-copy"><span class="twb-job-row-title">Разбор фото кардио</span><span class="twb-job-row-label">Кардио 5 км</span><span class="twb-job-row-detail">готово · 2 мин назад</span></span><button type="button" class="twb-job-row-action" aria-label="Открыть: Разбор фото кардио, готово">Открыть</button><span class="twb-job-row-bar" aria-hidden="true" data-indeterminate="0"><i style="transform: scaleX(1);"></i></span></li><li class="twb-job-row" data-job-row="1" data-job-kind="diary_analyze" data-job-phase="canceled" data-tone="neutral"><span class="twb-job-row-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="tabler-icon tabler-icon-brain" aria-hidden="true"><path d="M15.5 13a3.5 3.5 0 0 0 -3.5 3.5v1a3.5 3.5 0 0 0 7 0v-1.8"></path><path d="M8.5 13a3.5 3.5 0 0 1 3.5 3.5v1a3.5 3.5 0 0 1 -7 0v-1.8"></path><path d="M17.5 16a3.5 3.5 0 0 0 0 -7h-.5"></path><path d="M19 9.3v-2.8a3.5 3.5 0 0 0 -7 0"></path><path d="M6.5 16a3.5 3.5 0 0 1 0 -7h.5"></path><path d="M5 9.3v-2.8a3.5 3.5 0 0 1 7 0v10"></path></svg></span><span class="twb-job-row-copy"><span class="twb-job-row-title">Разбор тренировки</span><span class="twb-job-row-label">Отменено</span><span class="twb-job-row-detail">отменено · 45 с назад</span></span><button type="button" class="twb-job-row-action" aria-label="Скрыть: Разбор тренировки, отменено">Скрыть</button></li></ul><button type="button" class="twb-job-foot">Скрыть готовые</button></div></div>
+</div>
+</body></html>

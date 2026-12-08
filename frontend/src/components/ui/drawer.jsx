@@ -2,6 +2,7 @@ import * as React from "react"
 import { Drawer as DrawerPrimitive } from "vaul"
 
 import { cn } from "@/lib/utils"
+import { useNavOverlay } from "@/context/NavChromeContext"
 
 const Drawer = ({
   shouldScaleBackground = true,
@@ -25,6 +26,15 @@ const DrawerOverlay = React.forwardRef(({ className, ...props }, ref) => (
 ))
 DrawerOverlay.displayName = DrawerPrimitive.Overlay.displayName
 
+/* Регистрация оверлея для нижней навигации. Стоит ВНУТРИ Portal: vaul поверх
+   Radix Dialog не пускает детей портала в DOM, пока Root закрыт, поэтому
+   «смонтирован» здесь == «дровер открыт». В самом DrawerContent флаг был бы
+   всегда true — он монтируется и при закрытом Root. */
+const DrawerNavSlot = () => {
+  useNavOverlay(true)
+  return null
+}
+
 const DrawerContent = React.forwardRef(({ className, children, ...props }, ref) => (
   <DrawerPortal>
     <DrawerOverlay />
@@ -35,6 +45,7 @@ const DrawerContent = React.forwardRef(({ className, children, ...props }, ref) 
         className
       )}
       {...props}>
+      <DrawerNavSlot />
       <div className="mx-auto mt-4 h-2 w-[100px] rounded-full bg-muted" />
       {children}
     </DrawerPrimitive.Content>

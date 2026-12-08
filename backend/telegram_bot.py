@@ -8,12 +8,26 @@ Telegram Bot для отправки уведомлений клиентам и 
 import os
 import httpx
 import logging
+from pathlib import Path
 from typing import Optional, Dict, Any
 from datetime import datetime, timezone
 
+from dotenv import load_dotenv
+
 logger = logging.getLogger(__name__)
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+# ВАЖНО: читаем .env сами, не полагаясь на порядок импортов в server.py.
+# Раньше токен брался из os.getenv() на этапе импорта, а server.py грузил
+# .env и .env.local на 6 строк НИЖЕ импорта telegram_bot — токен успевал
+# зафиксироваться как None, и бот молчал даже при корректно заполненном
+# .env.local (проверено: telegram_bot.TELEGRAM_BOT_TOKEN = None при заданном
+# токене в файле). load_dotenv идемпотентен: существующие переменные
+# окружения он не перетирает, если override=False.
+_ROOT = Path(__file__).resolve().parent
+load_dotenv(_ROOT / ".env")
+load_dotenv(_ROOT / ".env.local", override=True)
+
+TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip() or None
 TELEGRAM_API_BASE = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
 
@@ -144,7 +158,10 @@ async def send_workout_completed_notification(
 Можешь посмотреть результаты в приложении.
     """.strip()
     
-    return await send_message(coach_telegram_id, text, disable_notification=True)
+    # ВАЖНО: раньше здесь стояло disable_notification=True — сообщение о
+    # завершении тренировки приходило без звука и терялось среди прочих.
+    # Событие требует реакции тренера, поэтому шлём обычным (со звуком).
+    return await send_message(coach_telegram_id, text)
 
 
 async def send_new_client_notification(
@@ -192,7 +209,7 @@ async def send_workout_skipped_notification(
 Возможно, стоит уточнить причину.
     """.strip()
     
-    return await send_message(coach_telegram_id, text, disable_notification=True)
+    return await send_message(coach_telegram_id, text)
 
 
 async def send_congratulations(

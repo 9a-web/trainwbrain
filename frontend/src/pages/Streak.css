@@ -6,7 +6,9 @@
   min-height: 100vh;
   min-height: 100dvh;
   background-color: #1c1c1c;
-  padding: 0 20px 40px;
+  /* 40px не хватало даже на саму панель навигации: последний блок серии
+     подлезал под неё. Запас берём из --twb-nav-space. */
+  padding: 0 20px calc(var(--twb-nav-space, 86px) + 8px);
   animation: twb-fade-in 0.4s ease both;
   overflow-x: hidden;
 }

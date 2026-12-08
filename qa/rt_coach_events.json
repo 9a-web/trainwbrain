@@ -1,0 +1,21 @@
+[
+ {
+  "type": "connected",
+  "room": "user:953488276686",
+  "payload": {
+   "telegram_id": 953488276686,
+   "name": "Никита"
+  },
+  "ts": "2026-12-03T00:05:50.928195+00:00"
+ },
+ {
+  "type": "session.finished",
+  "room": "user:953488276686",
+  "payload": {
+   "session_id": "fcd417fb-fc4c-4ad5-bf82-2fdcf7bc2403",
+   "plan_id": "qaclient-plan-0001",
+   "athlete_telegram_id": 999000111222
+  },
+  "ts": "2026-12-03T00:05:51.495709+00:00"
+ }
+]

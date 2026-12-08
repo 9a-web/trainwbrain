@@ -62,8 +62,16 @@ export const registerUser = (payload) =>
 // --- Упражнения ---
 export const getExercises = (params) =>
   client.get(`/exercises`, { params }).then((r) => r.data);
-export const createExercise = (payload) =>
-  client.post(`/exercises`, payload).then((r) => r.data);
+export const createExercise = (payload, params) =>
+  client.post(`/exercises`, payload, { params }).then((r) => r.data);
+export const updateExercise = (id, payload) =>
+  client.patch(`/exercises/${id}`, payload).then((r) => r.data);
+export const deleteExercise = (id) =>
+  client.delete(`/exercises/${id}`).then((r) => r.data);
+// Подсказки конструктора: существующие упражнения, похожие на введённое имя.
+export const findSimilarExercises = (name, excludeId) =>
+  client.get(`/exercises/similar`, { params: { name, exclude_id: excludeId } })
+    .then((r) => r.data);
 
 // --- Шаблоны программ ---
 export const getTemplates = (params) =>
@@ -239,18 +247,55 @@ export const coachLink = (code, athlete_telegram_id) =>
   client.post(`/coach/link`, { code, athlete_telegram_id }).then((r) => r.data);
 export const coachUnlink = (athlete_telegram_id) =>
   client.post(`/coach/unlink`, { athlete_telegram_id }).then((r) => r.data);
+// Расторжение связи со стороны тренера. Симметрично coachUnlink (который
+// вызывает только сам атлет): без этого тренер не мог убрать ушедшего клиента
+// из списка активных — запись висела навсегда.
+export const coachUnlinkClient = (coachId, athleteId) =>
+  client.post(`/coach/${coachId}/clients/${athleteId}/unlink`).then((r) => r.data);
 export const getCoachClients = (telegramId) =>
   client.get(`/coach/${telegramId}/clients`).then((r) => r.data);
+
+// --- Импорт истории тренировок из заметок тренера ---
+// Разбор заметки идёт фоном: возвращается { job_id }, результат — в job.template.
+export const coachNotesParse = (coachId, payload) =>
+  client.post(`/coach/${coachId}/notes/parse`, payload).then((r) => r.data);
+export const getCoachNotesDraft = (coachId, draftId) =>
+  client.get(`/coach/${coachId}/notes/drafts/${draftId}`).then((r) => r.data);
+export const updateCoachNotesDraft = (coachId, draftId, payload) =>
+  client.patch(`/coach/${coachId}/notes/drafts/${draftId}`, payload).then((r) => r.data);
+export const applyCoachNotesDraft = (coachId, payload) =>
+  client.post(`/coach/${coachId}/notes/apply`, payload).then((r) => r.data);
+export const createCoachClient = (coachId, payload) =>
+  client.post(`/coach/${coachId}/clients`, payload).then((r) => r.data);
 export const getCoachClientPlan = (coachId, athleteId) =>
   client.get(`/coach/${coachId}/clients/${athleteId}/plan`).then((r) => r.data);
 export const getCoachClientSession = (coachId, athleteId) =>
   client.get(`/coach/${coachId}/clients/${athleteId}/session`).then((r) => r.data);
+// Кто заполняет силовые клиенту: онлайн-клиент сам или тренер за него.
+export const getCoachClientAccess = (coachId, athleteId) =>
+  client.get(`/coach/${coachId}/clients/${athleteId}/access`).then((r) => r.data);
+export const setCoachClientLogStrength = (coachId, athleteId, logStrength) =>
+  client.patch(`/coach/${coachId}/clients/${athleteId}/access`, { log_strength: logStrength }).then((r) => r.data);
 export const getAthleteCoach = (telegramId) =>
   client.get(`/athlete/${telegramId}/coach`).then((r) => r.data);
 export const coachCreateDiarySession = (coachId, athleteId, payload) =>
   client.post(`/coach/${coachId}/diary/${athleteId}`, payload).then((r) => r.data);
 export const coachListDiarySessions = (coachId, athleteId, params) =>
   client.get(`/coach/${coachId}/diary/${athleteId}/history`, { params }).then((r) => r.data);
+export const coachGetActiveDiary = (coachId, athleteId) =>
+  client.get(`/coach/${coachId}/clients/${athleteId}/diary/active`).then((r) => r.data);
+export const coachUpdateDiarySession = (coachId, athleteId, sessionId, body) =>
+  client.patch(`/coach/${coachId}/clients/${athleteId}/diary/${sessionId}`, body).then((r) => r.data);
+export const coachDeleteDiarySession = (coachId, athleteId, sessionId) =>
+  client.delete(`/coach/${coachId}/clients/${athleteId}/diary/${sessionId}`).then((r) => r.data);
+export const coachAutoPlanPreview = (coachId, athleteId, body) =>
+  client.post(`/coach/${coachId}/clients/${athleteId}/auto-plan/preview`, body).then((r) => r.data);
+export const coachAutoPlanApply = (coachId, athleteId, body) =>
+  client.post(`/coach/${coachId}/clients/${athleteId}/auto-plan/apply`, body).then((r) => r.data);
+export const athleteAutoPlanPreview = (body) =>
+  client.post(`/diary/auto-plan/preview`, body).then((r) => r.data);
+export const athleteAutoPlanApply = (body) =>
+  client.post(`/diary/auto-plan/apply`, body).then((r) => r.data);
 export const setPlanVisibility = (planId, visibility) =>
   client.patch(`/plans/${planId}/visibility`, { visibility }).then((r) => r.data);
 export const publishPlanWeek = (planId, week, published) =>
@@ -393,3 +438,43 @@ export const pollDiaryJob = async (jobId, { interval = 2500, timeout = 180000 } 
     await new Promise((res) => setTimeout(res, interval));
   }
 };
+
+// --- Калибровка ---
+export const startCalibration = (params) =>
+  client.post(`/calibration/start`, params).then((r) => r.data);
+export const submitCalibrationAttempt = (pointId, payload) =>
+  client.patch(`/calibration/${pointId}/attempt`, payload).then((r) => r.data);
+export const getCalibration = (pointId) =>
+  client.get(`/calibration/${pointId}`).then((r) => r.data);
+export const getCalibrationByExercise = (exerciseSlug) =>
+  client.get(`/calibration/exercise/${encodeURIComponent(exerciseSlug)}`).then((r) => r.data);
+export const getCoachCalibrationPoints = (coachId, athleteId) =>
+  client.get(`/coach/${coachId}/clients/${athleteId}/calibration/points`).then((r) => r.data);
+export const deleteCalibration = (pointId) =>
+  client.delete(`/calibration/${pointId}`).then((r) => r.data);
+
+// --- ИИ-Оракул: ответы строго по фактам приложения + безопасные действия ---
+export const askOracle = (payload) =>
+  client.post(`/oracle/ask`, payload).then((r) => r.data);
+export const applyOracleAction = (payload) =>
+  client.post(`/oracle/apply`, payload).then((r) => r.data);
+export const getOracleContext = () =>
+  client.get(`/oracle/context`).then((r) => r.data);
+export const getOracleDashboard = (athleteId) =>
+  client.get(`/oracle/dashboard`, { params: athleteId ? { athlete_id: athleteId } : {} }).then((r) => r.data);
+export const getOracleBrief = (athleteId) =>
+  client.get(`/oracle/brief`, { params: athleteId ? { athlete_id: athleteId } : {} }).then((r) => r.data);
+export const suggestOracleWorkout = (payload) =>
+  client.post(`/oracle/suggest`, payload).then((r) => r.data);
+
+// --- ИИ-Оракул 2.0: многошаговый чат с агентами и сохранённые треды ---
+export const oracleChat = (payload, opts = {}) =>
+  client.post(`/oracle/chat`, payload, opts).then((r) => r.data);
+export const getOracleAgents = () =>
+  client.get(`/oracle/agents`).then((r) => r.data);
+export const getOracleThreads = () =>
+  client.get(`/oracle/threads`).then((r) => r.data);
+export const getOracleThread = (threadId) =>
+  client.get(`/oracle/threads/${encodeURIComponent(threadId)}`).then((r) => r.data);
+export const deleteOracleThread = (threadId) =>
+  client.delete(`/oracle/threads/${encodeURIComponent(threadId)}`).then((r) => r.data);

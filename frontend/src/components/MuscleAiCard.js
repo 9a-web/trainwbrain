@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Brain, Loader2, RefreshCw, Sparkles, TriangleAlert } from "lucide-react";
+import { Brain, Loader2, RefreshCw, Sparkles, TriangleAlert } from "@/lib/tabler-icons";
 import { getSessionMuscleLoad, analyzeSessionMuscles } from "@/api";
 import { MUSCLE_LABELS } from "@/lib/muscles";
 import "./MuscleAiCard.css";

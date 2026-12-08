@@ -3,7 +3,8 @@
   min-height: 100vh;
   background: #1C1C1C;
   color: #fff;
-  padding: 40px 20px 80px;
+  /* Нижний запас — под живую панель навигации (было «на глаз» 80px). */
+  padding: 40px 20px calc(var(--twb-nav-space, 86px) + 8px);
   max-width: 720px;
   margin: 0 auto;
 }
@@ -365,7 +366,9 @@
 /* Адаптивность */
 @media (max-width: 480px) {
   .notif-page {
-    padding: 24px 16px 80px;
+    /* тот же живой запас, что и в базовом правиле: меняются только
+       горизонтальные поля и верх */
+    padding: 24px 16px calc(var(--twb-nav-space, 86px) + 8px);
   }
 
   .notif-title {

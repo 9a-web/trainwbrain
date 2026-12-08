@@ -5,9 +5,17 @@
 """
 
 import logging
+import os
 from typing import List, Dict, Optional
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from motor.motor_asyncio import AsyncIOMotorDatabase
+
+# Часовой пояс приложения: тихие часы и «сегодня» считаются по нему, а не по
+# UTC. Раньше `is_quiet_hours` сравнивал UTC-время с локальными настройками
+# ("22:00"–"08:00"), из-за чего в Москве тишина наступала в 01:00, а не в
+# 22:00, и напоминалка могла прийти ночью.
+APP_TZ = ZoneInfo(os.getenv("APP_TZ", "Europe/Moscow"))
 
 from telegram_bot import (
     send_workout_reminder,
@@ -20,6 +28,36 @@ from telegram_bot import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _log_delivery(db: AsyncIOMotorDatabase, *, kind: str, recipient: int,
+                        success) -> None:
+    """Записать попытку доставки в `notification_log`.
+
+    Зачем: отправка возвращает bool, но раньше никто его не проверял — при
+    пустом `TELEGRAM_BOT_TOKEN` все уведомления молча «исчезали», и о проблеме
+    нельзя было узнать ни из логов, ни из БД. Теперь каждая попытка оставляет
+    след, а `/health` показывает счётчики sent/failed.
+
+    Значение success: True/False, либо None — если отправка не выполнялась
+    (нет тренера, отключены настройки, тихие часы). Такие случаи не считаем
+    ошибкой доставки, но фиксируем как `skipped` для полноты картины.
+    """
+    if success is True:
+        status = "sent"
+    elif success is False:
+        status = "failed"
+    else:
+        status = "skipped"
+    try:
+        await db.notification_log.insert_one({
+            "kind": kind,
+            "recipient_telegram_id": recipient,
+            "status": status,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+    except Exception as e:  # pragma: no cover - лог не должен ломать отправку
+        logger.warning(f"notification_log write failed: {e}")
 
 
 async def get_notification_settings(db: AsyncIOMotorDatabase, user_telegram_id: int) -> Dict:
@@ -73,7 +111,7 @@ async def is_quiet_hours(settings: Dict) -> bool:
     if not settings.get("quiet_hours_enabled", False):
         return False
     
-    now = datetime.now(timezone.utc)
+    now = datetime.now(APP_TZ)
     current_time = now.strftime("%H:%M")
     
     start = settings.get("quiet_hours_start", "22:00")
@@ -84,6 +122,72 @@ async def is_quiet_hours(settings: Dict) -> bool:
         return current_time >= start or current_time <= end
     else:
         return start <= current_time <= end
+
+
+def _workout_for_today(plan: dict, local_today) -> tuple:
+    """Есть ли сегодня тренировка по плану. Возвращает (название, время) или (None, None).
+
+    Почему не старое поле `schedule`: его НЕ ЗАПИСЫВАЕТ ни один эндпоинт —
+    проверено на живой БД: `schedule` отсутствовал у всех 27 планов из 27.
+    Поэтому напоминания о тренировках не отправлялись никогда, хотя джоб
+    крутился каждые 15 минут. Считаем по реальным данным плана:
+    `start_date` + `training_days` (+ `current_week`, вычисляемый по календарю).
+    """
+    try:
+        start = plan.get("start_date")
+        if not start:
+            return None, None
+        start_d = datetime.fromisoformat(str(start)[:10]).date()
+        days_passed = (local_today - start_d).days
+        if days_passed < 0:
+            return None, None
+
+        # В какой неделе плана находится локальная дата
+        week_no = days_passed // 7 + 1
+        weeks = plan.get("weeks") or []
+        if week_no < 1 or week_no > (len(weeks) or 1):
+            return None, None
+
+        # День недели тренировки: 1=Пн … 7=Вс
+        isoweekday = local_today.isoweekday()
+        training_days = [int(d) for d in (plan.get("training_days") or [])]
+
+        if training_days:
+            # Режим «фиксированные дни недели» (как хранит редактор плана).
+            if isoweekday not in training_days:
+                return None, None
+        else:
+            # Режим «дни по порядку»: тренировки идут подряд с дня старта.
+            # Без training_days ориентируемся на дни внутри недели плана.
+            week = next((w for w in weeks if w.get("week_index") == week_no), None)
+            day = next((d for d in ((week or {}).get("days") or [])
+                        if d.get("day_index") == isoweekday), None)
+            if not day or day.get("rest"):
+                return None, None
+
+        # Название дня текущей недели.
+        week = next((w for w in weeks if w.get("week_index") == week_no), None)
+        week_days = list((week or {}).get("days") or [])
+
+        # 1) прямое совпадение: day_index — это день недели (1=Пн … 7=Вс).
+        day = next((d for d in week_days if d.get("day_index") == isoweekday), None)
+
+        # 2) отказоустойчиво: в живых данных training_days и day_index иногда
+        #    расходятся (проверено: у 4 планов из 8, например training_days=
+        #    [1,3,5] при day_index=[2,4,6]). Тогда берём тренировку по её
+        #    ПОРЯДКОВОМУ номеру внутри training_days: для [1,3,5] среда —
+        #    вторая тренировка недели.
+        if day is None and training_days and isoweekday in training_days:
+            pos = training_days.index(isoweekday)
+            if pos < len(week_days):
+                day = week_days[pos]
+
+        if day and day.get("rest"):
+            return None, None
+        name = (day or {}).get("title") or plan.get("name") or "Тренировка"
+        return name, None
+    except Exception:
+        return None, None
 
 
 async def notify_upcoming_workouts(db: AsyncIOMotorDatabase) -> int:
@@ -97,6 +201,7 @@ async def notify_upcoming_workouts(db: AsyncIOMotorDatabase) -> int:
     """
     sent_count = 0
     now = datetime.now(timezone.utc)
+    local_today = datetime.now(APP_TZ).date()
     
     # Получить все активные планы
     plans = await db.plans.find({"status": "active"}).to_list(1000)
@@ -115,39 +220,7 @@ async def notify_upcoming_workouts(db: AsyncIOMotorDatabase) -> int:
         if await is_quiet_hours(settings):
             continue
         
-        # Время до тренировки
-        time_before = settings.get("time_before_workout_minutes", 120)
-        target_time = now + timedelta(minutes=time_before)
-        
-        # Проверить есть ли тренировка в это время
-        # Логика зависит от типа расписания плана
-        schedule = plan.get("schedule", {})
-        schedule_type = schedule.get("type")
-        
-        workout_name = None
-        scheduled_time = None
-        
-        if schedule_type == "days_of_week":
-            # Проверить день недели
-            target_weekday = target_time.weekday()  # 0=Monday
-            days = schedule.get("days", [])
-            
-            if target_weekday in days:
-                # Есть тренировка в этот день
-                workout_name = plan.get("name", "Тренировка")
-                scheduled_time = schedule.get("time")  # если указано время
-        
-        elif schedule_type == "calendar":
-            # Проверить конкретную дату
-            dates = schedule.get("dates", [])
-            target_date_str = target_time.date().isoformat()
-            
-            if target_date_str in dates:
-                workout_name = plan.get("name", "Тренировка")
-        
-        elif schedule_type == "any_day":
-            # Для "любой день" не отправляем автонапоминания
-            pass
+        workout_name, scheduled_time = _workout_for_today(plan, local_today)
         
         if workout_name:
             # Проверить не было ли уже отправлено напоминание сегодня
@@ -305,7 +378,13 @@ async def notify_coach_on_workout_complete(
     
     if success:
         logger.info(f"Notified coach {coach_tg} about workout completion by {athlete_telegram_id}")
-    
+    else:
+        logger.warning(
+            "Workout-completed notification NOT delivered to coach %s "
+            "(check TELEGRAM_BOT_TOKEN)", coach_tg)
+
+    await _log_delivery(db, kind="workout_completed",
+                        recipient=coach_tg, success=success)
     return success
 
 
@@ -336,7 +415,13 @@ async def notify_coach_on_new_client(
     
     if success:
         logger.info(f"Notified coach {coach_telegram_id} about new client {athlete_telegram_id}")
-    
+    else:
+        logger.warning(
+            "New-client notification NOT delivered to coach %s "
+            "(check TELEGRAM_BOT_TOKEN)", coach_telegram_id)
+
+    await _log_delivery(db, kind="new_client",
+                        recipient=coach_telegram_id, success=success)
     return success
 
 

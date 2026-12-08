@@ -1,9 +1,9 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, Copy, Link2, Users, ChevronRight, Dumbbell, Activity } from "lucide-react";
-import { toast } from "sonner";
+import { ArrowLeft, Copy, Link2, Users, ChevronRight, Dumbbell, Activity, FileText, Unlink } from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { useUser } from "@/context/UserContext";
-import { getCoachClients, coachInvite } from "@/api";
+import { getCoachClients, coachInvite, coachUnlinkClient } from "@/api";
 import { haptic } from "@/lib/platform";
 import { useBackButton } from "@/hooks/useTelegramUI";
 import { useRealtime } from "@/hooks/useRealtime";
@@ -110,6 +110,24 @@ export default function Coach() {
     }
   };
 
+  // Расторжение связи. Раньше уйти мог только клиент, поэтому при уходе
+  // клиента («пропал», закончилась оплата) карточка висела в списке вечно.
+  const unlinkClient = async (athleteId, name) => {
+    const label = name || "этого клиента";
+    if (!window.confirm(
+      `Отвязать ${label}? История тренировок сохранится, но клиент пропадёт ` +
+      `из вашего списка и получит права самостоятельного атлета.`
+    )) return;
+    haptic("medium");
+    try {
+      await coachUnlinkClient(coachId, athleteId);
+      setClients((prev) => prev.filter((c) => (c.athlete || {}).telegram_id !== athleteId));
+      toast.success("Клиент отвязан");
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Не удалось отвязать клиента");
+    }
+  };
+
   return (
     <div className="coach-page" data-testid="coach-page">
       <header className="coach-header">
@@ -142,6 +160,20 @@ export default function Coach() {
           ) : null}
         </div>
       </div>
+
+      {/* Импорт истории тренировок из заметок */}
+      <button
+        className="coach-notes-entry"
+        onClick={() => {
+          haptic("light");
+          navigate("/coach/notes");
+        }}
+        data-testid="coach-notes-entry"
+      >
+        <FileText size={18} />
+        <span>Импорт истории из заметок</span>
+        <ChevronRight size={18} />
+      </button>
 
       {/* Приглашения (клиентские коды) */}
       {(capsLoading || capabilities === null || isCoachRole) ? (
@@ -185,6 +217,11 @@ export default function Coach() {
                 <div className="client-main">
                   <div className="client-name-row">
                     <span className="client-name">{a.first_name || "Спортсмен"}</span>
+                    {c.pending_activation ? (
+                      <span className="status-badge status-pending" title="Клиент ещё не вошёл по коду">
+                        ожидает входа
+                      </span>
+                    ) : null}
                     {liveStatus === 'on_workout' && (
                       <span
                         className="client-live client-live-btn"
@@ -228,6 +265,19 @@ export default function Coach() {
                     {last ? `Последняя тренировка: ${last}` : "Тренировок ещё не было"}
                   </div>
                 </div>
+                <button
+                  className="client-unlink"
+                  title="Отвязать клиента"
+                  aria-label="Отвязать клиента"
+                  data-testid={`client-unlink-${a.telegram_id}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    unlinkClient(a.telegram_id, a.first_name);
+                  }}
+                  onKeyDown={(e) => e.stopPropagation()}
+                >
+                  <Unlink size={16} />
+                </button>
                 <ChevronRight size={20} className="client-chevron" />
               </div>
             );

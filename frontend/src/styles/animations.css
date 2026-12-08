@@ -136,11 +136,6 @@
   box-shadow: 0 0 0 3px rgba(255, 107, 0, 0.35);
 }
 
-/* ---------- Splash logo: gentle breathing scale on top of the pulse ---------- */
-.app-splash-logo {
-  animation: twb-splash-pulse 1.4s ease-in-out infinite, twb-float 3s ease-in-out infinite;
-}
-
 /* ---------- Respect reduced-motion preferences ---------- */
 @media (prefers-reduced-motion: reduce) {
   *,

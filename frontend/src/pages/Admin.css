@@ -3,7 +3,10 @@
   min-height: 100dvh;
   background: #1c1c1c;
   color: #fff;
-  padding: 32px 20px calc(60px + env(safe-area-inset-bottom));
+  /* Нижний запас — из живого токена панели навигации. safe-area в нём уже
+     учтена (панель измеряет себя вместе со своим отступом от низа), поэтому
+     env() оставлен только фолбэком до первого измерения. */
+  padding: 32px 20px var(--twb-nav-space, calc(86px + env(safe-area-inset-bottom, 0px)));
   max-width: 720px;
   margin: 0 auto;
   overflow-x: hidden;

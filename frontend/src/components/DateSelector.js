@@ -1,15 +1,17 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
-import { Zap, Pause, Play, Square, Lock, Info } from 'lucide-react';
+import { Zap, Pause, Play, Square, Lock, Info } from '@/lib/tabler-icons';
 import { Link } from 'react-router-dom';
-import { toast } from 'sonner';
+import { toast } from "@/lib/toast";
 import { useUser } from '@/context/UserContext';
 import { useCapabilities } from '@/hooks/useCapabilities';
 import {
   getActivePlan, getCoachClientPlan, getCoachClientSession, getWeekProgress, getPlanDay,
   startSession, getActiveSession, sessionExerciseAction,
   editSessionExercise, finishSession, resumeSession, pauseSession, logSessionSet,
+  coachListDiarySessions,
 } from '@/api';
 import WorkoutView from '@/components/WorkoutView';
+import CoachDiaryBoard from '@/components/CoachDiaryBoard';
 import MuscleAiCard from '@/components/MuscleAiCard';
 import Portal from '@/components/Portal';
 import { haptic, hapticNotify, hapticSelection } from '@/lib/platform';
@@ -129,6 +131,13 @@ const DateSelector = ({
   // — выбранный подопечный или null (тогда ничего не загружено).
   coachId = null,
   athlete = null,
+  // Тренер может вести дневник без программы или подобрать план автоматически.
+  onOpenDiary = null,
+  onRequestPlan = null,
+  // «Дневник» использует тот же селектор даты и карточки недели, что «План»,
+  // но под ними — живая доска с добавлением упражнений.
+  diaryMode = false,
+  onDiarySaved = null,
 }) => {
   const { user } = useUser();
   const { can: canPerm } = useCapabilities();
@@ -156,6 +165,8 @@ const DateSelector = ({
   const [planLoading, setPlanLoading] = useState(true);
   const [activeAny, setActiveAny] = useState(null); // идущая тренировка клиента
   const [progressByDay, setProgressByDay] = useState({}); // day_index -> info
+  const [diaryByDate, setDiaryByDate] = useState({}); // YYYY-MM-DD -> diary session
+  const [diaryTick, setDiaryTick] = useState(0);
   const [dayDetail, setDayDetail] = useState(null);
   const [dayLoading, setDayLoading] = useState(false);
   const [session, setSession] = useState(null);
@@ -309,8 +320,17 @@ const DateSelector = ({
 
   const jumpedRef = useRef(null);
   useEffect(() => {
+    // В режиме дневника дату выбирает тренер вручную: автопереход к активной
+    // план-сессии перезаписал бы выбранный день, а запись дневника
+    // автосохраняется именно под выбранной датой — тренировка «на сегодня»
+    // ушла бы на дату чужой сессии.
+    if (diaryMode) return;
     if (!coachMode || !plan?.id || !activeAny) return;
-    if (activeAny.status !== 'in_progress' || activeAny.mode === 'diary') return;
+    if (activeAny.status !== 'in_progress') return;
+    // Переходим только к план-сессиям. У план-сессий поля `mode` нет вовсе
+    // (в БД оно отсутствует), поэтому проверяем «чужой режим», а не
+    // равенство 'diary': иначе план-сессия считалась бы дневниковой.
+    if (activeAny.mode != null && activeAny.mode !== 'plan') return;
     if (activeAny.plan_id !== plan.id) return;
     if (jumpedRef.current === activeAny.id) return;
     const wk = Number(activeAny.week_index);
@@ -320,7 +340,7 @@ const DateSelector = ({
     setWeekOffset(clampOffset(wk - baseWeek));
     const d = activeAny.date ? new Date(`${activeAny.date}T12:00:00`) : null;
     if (d && !Number.isNaN(d.getTime())) setSelectedDate(d);
-  }, [coachMode, plan?.id, activeAny, baseWeek, clampOffset]);
+  }, [diaryMode, coachMode, plan?.id, activeAny, baseWeek, clampOffset]);
 
   // Загрузка прогресса по дням выбранной недели
   useEffect(() => {
@@ -340,6 +360,27 @@ const DateSelector = ({
     return () => { cancelled = true; };
   }, [plan?.id, planWeek, athleteId, weekDatesStr]);
 
+  // Дневник: отметки на карточках дат — где уже есть записи тренера.
+  useEffect(() => {
+    if (!diaryMode || !coachMode || !coachId || !coachAthleteId) {
+      setDiaryByDate({});
+      return undefined;
+    }
+    let cancelled = false;
+    coachListDiarySessions(coachId, coachAthleteId, { limit: 90 })
+      .then((data) => {
+        if (cancelled) return;
+        const map = {};
+        (data.sessions || []).forEach((s) => {
+          const key = String(s.date || "").slice(0, 10);
+          if (key) map[key] = s;
+        });
+        setDiaryByDate(map);
+      })
+      .catch(() => { if (!cancelled) setDiaryByDate({}); });
+    return () => { cancelled = true; };
+  }, [diaryMode, coachMode, coachId, coachAthleteId, diaryTick]);
+
   // Генерируем дни недели с учётом смещения
   const weekDays = useMemo(() => {
     const today = new Date();
@@ -355,17 +396,20 @@ const DateSelector = ({
 
       const di = toDayIndex(date.getDay());
       const info = progressByDay[di];
+      const diary = diaryMode ? diaryByDate[toISODate(date)] : null;
       days.push({
         date: date,
         dayName: DAY_NAMES[date.getDay()],
         dayNumber: date.getDate(),
-        progress: info?.progress_pct || 0,
-        isWorkout: !!info?.is_workout,
+        progress: diaryMode
+          ? (diary ? (diary.status === "in_progress" ? 55 : 100) : 0)
+          : (info?.progress_pct || 0),
+        isWorkout: diaryMode ? !!diary : !!info?.is_workout,
       });
     }
 
     return days;
-  }, [effectiveOffset, progressByDay]);
+  }, [effectiveOffset, progressByDay, diaryMode, diaryByDate]);
 
   // Загрузка деталей выбранного дня
   useEffect(() => {
@@ -388,6 +432,23 @@ const DateSelector = ({
     })();
     return () => { cancelled = true; };
   }, [plan?.id, planWeek, selectedDate, athleteId]);
+
+  // Переход к дате из истории дневника (может быть в другой неделе).
+  const jumpToDiaryDate = useCallback((iso) => {
+    const d = new Date(`${String(iso).slice(0, 10)}T12:00:00`);
+    if (Number.isNaN(d.getTime())) return;
+    const mondayOf = (x) => {
+      const y = new Date(x);
+      y.setHours(12, 0, 0, 0);
+      y.setDate(y.getDate() - ((y.getDay() + 6) % 7));
+      return y;
+    };
+    const offset = Math.round(
+      (mondayOf(d) - mondayOf(new Date())) / (7 * 24 * 3600 * 1000)
+    );
+    setSelectedDate(d);
+    setWeekOffset(clampOffset(offset));
+  }, [clampOffset]);
 
   const handleDayClick = (date, event) => {
     hapticSelection();
@@ -452,6 +513,40 @@ const DateSelector = ({
   const selectedDayIndex = toDayIndex(selectedDate.getDay());
   // Тренер ещё не опубликовал план — содержимое скрыто
   const isDraft = !coachMode && !!plan && plan.visibility === "draft";
+
+  // День плана для выбранной даты → предзаполнение дневника тренера (WS2 → WS1).
+  // Отдаём ровно контракт planPrefill: { key, title, exercises[] } с полями
+  // name/exercise_slug/exercise_id/muscle_group/is_accessory/sets_scheme.
+  // Источник — уже загруженный `dayDetail` (getPlanDay), новых запросов нет.
+  // Поля упражнения сверены с ответом API: backend _view_exercise отдаёт
+  // exercise_name / exercise_slug / exercise_id / muscle_group / is_accessory /
+  // sets_scheme (для подсобных sets_scheme пустой).
+  // useMemo держит ссылку стабильной между посторонними рендерами, чтобы
+  // потребитель не переприменял предзаполнение: сравнивать он должен по key.
+  const planPrefill = useMemo(() => {
+    if (!plan?.id || !dayDetail || dayDetail.is_rest) return null;
+    // dayDetail обнуляется в эффекте загрузки, но в первом рендере после смены
+    // даты он ещё может принадлежать прошлому дню. Сверяем идентичность дня по
+    // полям ответа getPlanDay (plan_id/week_index/day_index), иначе упражнения
+    // одного дня ушли бы в запись под другой датой.
+    if (String(dayDetail.plan_id ?? '') !== String(plan.id)) return null;
+    if (Number(dayDetail.week_index) !== Number(planWeek)) return null;
+    if (Number(dayDetail.day_index) !== Number(selectedDayIndex)) return null;
+    const exercises = dayDetail.exercises || [];
+    if (!exercises.length) return null;
+    return {
+      key: `${plan.id}:${planWeek}:${selectedDayIndex}:${toISODate(selectedDate)}`,
+      title: dayDetail.title || null,
+      exercises: exercises.map((e) => ({
+        name: e.exercise_name || e.name || '',
+        exercise_slug: e.exercise_slug || null,
+        exercise_id: e.exercise_id || null,
+        muscle_group: e.muscle_group || null,
+        is_accessory: !!e.is_accessory,
+        sets_scheme: Array.isArray(e.sets_scheme) ? e.sets_scheme : [],
+      })),
+    };
+  }, [plan?.id, planWeek, selectedDayIndex, selectedDate, dayDetail]);
 
   const refreshProgress = useCallback(async () => {
     if (!plan?.id) return;
@@ -931,7 +1026,7 @@ const DateSelector = ({
       <div className="date-title-row">
         <h2 className="selected-date-title">{formattedDate}</h2>
         <div className="date-actions" data-testid="date-actions">
-          {sessionStatus === 'in_progress' && canLogStrength ? (
+          {diaryMode ? null : sessionStatus === 'in_progress' && canLogStrength ? (
             <>
               <button className="icon-btn" type="button" onClick={handlePauseToggle}
                 aria-label={session.paused ? 'Продолжить' : 'Пауза'} data-testid="btn-pause">
@@ -981,6 +1076,28 @@ const DateSelector = ({
         </div>
       </div>
 
+      {/* Дневник тренера: тот же селектор даты, что в «Плане», но ниже —
+          карточки упражнений с добавлением в реальном времени. */}
+      {diaryMode && coachMode && coachAthleteId ? (
+        <CoachDiaryBoard
+          key={coachAthleteId}
+          coachId={coachId}
+          athlete={athlete}
+          initialDate={toISODate(selectedDate)}
+          selectedDate={toISODate(selectedDate)}
+          dateLocked
+          embedded
+          onDateChange={jumpToDiaryDate}
+          planPrefill={planPrefill}
+          onChanged={() => setDiaryTick((t) => t + 1)}
+          onSaved={(s) => {
+            setDiaryTick((t) => t + 1);
+            if (onDiarySaved) onDiarySaved(s);
+          }}
+          onRequestPlan={onRequestPlan}
+        />
+      ) : null}
+
       {/* Нет активной программы */}
       {!coachMode && !planLoading && !plan ? (
         <div className="no-plan-card" data-testid="no-plan-card">
@@ -1005,20 +1122,35 @@ const DateSelector = ({
         </div>
       ) : null}
 
-      {/* Режим тренера: у подопечного нет активной программы */}
-      {coachMode && coachAthleteId && !planLoading && !plan ? (
+      {/* Режим тренера: у подопечного нет активной программы.
+          Программа больше не обязательна: можно вести дневник вживую или
+          подобрать план автоматически по прошлым занятиям. */}
+      {!diaryMode && coachMode && coachAthleteId && !planLoading && !plan ? (
         <div className="no-plan-card" data-testid="coach-no-plan-card">
           <p className="no-plan-text">
-            У клиента пока нет активной программы — тренировку начать нельзя.
+            У клиента пока нет активной программы. Это не блокирует работу:
+            ведите тренировку в дневнике в реальном времени.
           </p>
-          <Link to={`/coach/${coachAthleteId}`} className="no-plan-button" data-testid="coach-open-client-button">
-            Открыть карточку клиента
-          </Link>
+          <div className="no-plan-actions">
+            {onOpenDiary ? (
+              <button type="button" className="no-plan-button" onClick={onOpenDiary} data-testid="coach-open-diary-button">
+                Вести дневник
+              </button>
+            ) : null}
+            {onRequestPlan ? (
+              <button type="button" className="no-plan-button ghost" onClick={onRequestPlan} data-testid="coach-auto-plan-button">
+                Подобрать план
+              </button>
+            ) : null}
+            <Link to={`/coach/${coachAthleteId}`} className="no-plan-button ghost" data-testid="coach-open-client-button">
+              Карточка клиента
+            </Link>
+          </div>
         </div>
       ) : null}
 
       {/* Тренер готовит план (черновик) */}
-      {isDraft ? (
+      {!diaryMode && isDraft ? (
         <div className="no-plan-card" data-testid="plan-preparing-card">
           <p className="no-plan-text">
             Ваш тренер готовит для вас программу. Она появится здесь, как только тренер её опубликует. 💪
@@ -1027,14 +1159,14 @@ const DateSelector = ({
       ) : null}
 
       {/* День отдыха */}
-      {plan && !isDraft && isRestSelected ? (
+      {!diaryMode && plan && !isDraft && isRestSelected ? (
         <div className="rest-day-note" data-testid="rest-day-note">
           День отдыха — восстановление 💤
         </div>
       ) : null}
 
       {/* Тренировка дня */}
-      {plan && !isDraft && !isRestSelected && view ? (
+      {!diaryMode && plan && !isDraft && !isRestSelected && view ? (
         <WorkoutView
           view={view}
           isPreview={!session}
@@ -1051,7 +1183,7 @@ const DateSelector = ({
       ) : null}
 
       {/* ИИ-разбор мышц после завершённой тренировки */}
-      {session && sessionStatus === 'finished' && session.id ? (
+      {!diaryMode && session && sessionStatus === 'finished' && session.id ? (
         <MuscleAiCard sessionId={session.id} testPrefix="session-muscle-ai" />
       ) : null}
 

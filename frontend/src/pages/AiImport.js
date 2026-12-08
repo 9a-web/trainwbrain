@@ -3,8 +3,8 @@ import { useNavigate, useLocation } from "react-router-dom";
 import {
   ArrowLeft, Sparkles, FileText, Wand2, Upload, KeyRound,
   CheckCircle2, PencilLine, Dumbbell, Eye, Camera, X,
-} from "lucide-react";
-import { toast } from "sonner";
+} from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { GrainGradient, MeshGradient } from "@paper-design/shaders-react";
 import {
   getAiStatus, aiGenerateProgram, aiParseProgram, aiParseProgramFile, aiProgramQuestions, getAiJob,
@@ -40,9 +40,9 @@ const REFINE_BUSY_STEPS = [
   "Почти готово…",
 ];
 const PHOTO_BUSY_STEPS = [
-  "Распознаём фото через Gemini…",
+  "Распознаём фото…",
   "Выделяем упражнения и подходы…",
-  "Собираем структуру программы в DeepSeek…",
+  "Собираем структуру программы…",
   "Расставляем веса и повторы…",
   "Почти готово…",
 ];
@@ -389,7 +389,7 @@ export default function AiImport() {
         </button>
         <div>
           <h1 className="ai-title">ИИ-анализ</h1>
-          <span className="ai-model">{status?.model || "deepseek-v4-flash"}</span>
+          <span className="ai-model">TWB Mindset AI</span>
         </div>
       </header>
 
@@ -398,7 +398,7 @@ export default function AiImport() {
           <KeyRound size={18} />
           <div>
             <b>ИИ пока не подключён</b>
-            <p>Функция станет активной после добавления API-ключа сервиса (DeepSeek / openmodel / routerai).</p>
+            <p>Функция станет активной после подключения модели TWB Mindset AI.</p>
           </div>
         </div>
       ) : null}
@@ -720,7 +720,7 @@ export default function AiImport() {
               <KeyRound size={18} />
               <div>
                 <b>Разбор по фото недоступен</b>
-                <p>Требуется ключ Gemini (переменные <code>AI_VISION_*</code> в backend/.env).</p>
+                <p>Распознавание фото пока не подключено к TWB Mindset AI.</p>
               </div>
             </div>
           ) : null}

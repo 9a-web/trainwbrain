@@ -1,6 +1,6 @@
 import React, { useCallback, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Eye, Loader2, LogOut } from "lucide-react";
+import { Eye, Loader2, LogOut } from "@/lib/tabler-icons";
 import { useAuth } from "@/context/AuthContext";
 import { useCapabilities } from "@/hooks/useCapabilities";
 import { useBackButton } from "@/hooks/useTelegramUI";
@@ -12,8 +12,8 @@ import "./ClientDashboard.css";
  *
  * Это ровно тот же главный экран, что видит тренер (HomeScreen): приветствие,
  * тренировочная серия, кардио за неделю и недельный план с тренировками.
- * Отличие одно — read-only: нет доступа к библиотеке программ, к запуску
- * тренировки и к редактированию плана.
+ * Отличие — read-only по праву log_strength: офлайн-клиент (силовые заполняет
+ * тренер) видит режим просмотра, онлайн-клиент логирует тренировки сам.
  */
 export default function ClientDashboard() {
   const { switchMode } = useAuth();
@@ -23,9 +23,12 @@ export default function ClientDashboard() {
 
   // Пока capabilities не загрузились, считаем экран клиентским (без прав на
   // редактирование), чтобы кнопка «Начать» не мелькала до ответа бэкенда.
-  const managed = capabilities?.access_tier === "coach_managed";
+  // Read-only определяется ФАКТИЧЕСКИМ правом log_strength, а не уровнем
+  // доступа: у онлайн-клиента (coach_managed + выданный log_strength) свои
+  // тренировки логирует он сам, а офлайн-клиент (traincee, log_strength=false)
+  // остаётся read-only — за него силовые заполняет тренер.
   const clientPreview = capabilities?.active_mode === "client";
-  const readOnly = !capabilities || managed || clientPreview;
+  const readOnly = !capabilities || clientPreview || !can("log_strength");
 
   const exitPreview = useCallback(async () => {
     if (leavingPreview) return;

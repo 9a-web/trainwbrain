@@ -1,5 +1,5 @@
 import React from "react";
-import { Pencil, Trash2 } from "lucide-react";
+import { Pencil, Trash2 } from "@/lib/tabler-icons";
 import "./SupersetGroup.css";
 
 const SUPERSET_LETTERS = ["A", "B", "C", "D", "E", "F"];

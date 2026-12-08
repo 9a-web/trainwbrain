@@ -1,0 +1,23 @@
+{
+ "TAPS": [],
+ "notes": [],
+ "errors": [],
+ "reqs": [
+  "GET /api/me/capabilities ",
+  "GET /api/auth/me ",
+  "GET /api/me/capabilities ",
+  "GET /api/plans/active/960755865909 ",
+  "GET /api/me/capabilities ",
+  "GET /api/stats/960755865909 ",
+  "GET /api/stats/960755865909/cardio?period=week ",
+  "GET /api/me/capabilities ",
+  "GET /api/me/capabilities ",
+  "GET /api/plans/active/960755865909 ",
+  "GET /api/me/capabilities ",
+  "GET /api/stats/960755865909 ",
+  "GET /api/stats/960755865909/cardio?period=week ",
+  "GET https://ui-avatars.com/api/?name=%D0%9A%D0%BB%D0%B8%D0%B5%D0%BD%D1%82&background=FF6B00&color=fff&size=80&bold=true ",
+  "GET /api/plans/cef51c25-5387-4e3f-bab5-0de507f49ef8/week-progress?week=1&viewer=960755865909&dates=2026-11-30,2026-12-01,2026-12-02,2026-12-03,2026-12-04,2026-12-05,2026-12-06 ",
+  "GET /api/plans/cef51c25-5387-4e3f-bab5-0de507f49ef8/day?week=1&day=4&viewer=960755865909 "
+ ]
+}

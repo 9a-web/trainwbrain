@@ -1,0 +1,1404 @@
+/* =========================================================================
+   AUTH · AVANT-GARDE (TrainWithBrain)
+   Палитра строго из design_guidelines.json: #1C1C1C / #242424 / #FF6B00 / #FFDA24.
+   Типографика: GG Zaglav (дисплейная, локальная) + Plus Jakarta Sans (текст).
+   Три «дисциплины» файла:
+   1) сцена и фон (Velaris-шейдер на чёрном),
+   2) интро и переходы (коридор),
+   3) карточка и контролы формы.
+   ========================================================================= */
+
+.xa-scene {
+  --xa-ink: #000000;
+  --xa-ink-2: #242424;
+  --xa-accent: #ff6b00;
+  --xa-hot: #ff8a24;
+  --xa-sun: #ffda24;
+  --xa-line: rgba(255, 255, 255, 0.09);
+  --xa-line-soft: rgba(255, 255, 255, 0.05);
+  --xa-mute: rgba(255, 255, 255, 0.56);
+  --xa-mono: "GG Zaglav", "Plus Jakarta Sans", sans-serif;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  position: relative;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background-color: #000000;
+  color: #fff;
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  isolation: isolate;
+  font-family: "Plus Jakarta Sans", sans-serif;
+}
+
+/* =========================================================================
+   1. ФОН
+   ========================================================================= */
+.xa-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  /* Интро: фон «загорается» на второй стадии. */
+  opacity: 1;
+  transition: opacity 0.9s var(--ease-out);
+}
+.xa-scene.stage-0 .xa-bg {
+  opacity: 0;
+}
+
+/* Velaris: canvas-слой во весь экран; проявляется вместе со сценой. */
+.velaris-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* =========================================================================
+   2. ИНТРО + ПЕРЕХОД-«КОРИДОР»
+   ========================================================================= */
+
+/* Интро-шторка: держит кадр, пока поднимается WebGL, и уезжает вверх. */
+.xa-intro {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0e0e0e;
+  transition:
+    opacity 0.52s ease,
+    visibility 0.52s ease;
+}
+.xa-intro.is-done {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.xa-intro-in {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  animation: xa-intro-rise 0.8s var(--ease-out) both;
+}
+.xa-intro-logo {
+  width: 96px;
+  height: auto;
+  filter: drop-shadow(0 12px 34px rgba(255, 107, 0, 0.45));
+  animation: xa-intro-pulse 1.9s ease-in-out infinite;
+}
+.xa-intro-words {
+  display: flex;
+  gap: 7px;
+  font-family: var(--xa-mono);
+  font-size: 11px;
+  letter-spacing: 0.4em;
+  color: rgba(255, 255, 255, 0.55);
+  text-transform: uppercase;
+}
+.xa-intro-words span:nth-child(2) {
+  color: var(--xa-hot);
+}
+.xa-intro-bar {
+  position: relative;
+  width: 132px;
+  height: 2px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.12);
+}
+.xa-intro-bar i {
+  position: absolute;
+  inset: 0;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #ff6b00, #ffda24);
+  transform-origin: left center;
+  animation: xa-load 1.15s cubic-bezier(0.3, 0.8, 0.3, 1) forwards;
+}
+.xa-intro-note {
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.34em;
+  color: rgba(255, 255, 255, 0.28);
+}
+@keyframes xa-load {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+@keyframes xa-intro-rise {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes xa-intro-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    filter: drop-shadow(0 12px 34px rgba(255, 107, 0, 0.4));
+  }
+  50% {
+    transform: scale(1.035);
+    filter: drop-shadow(0 16px 44px rgba(255, 138, 36, 0.6));
+  }
+}
+
+/* Контекст перехода.
+   Используем 2D-масштаб + blur вместо translateZ: карточка живёт в контейнере
+   с overflow-y:auto, а он «сплющивает» 3D-контекст — визуально туннель
+   получается тот же, но работает стабильно во всех веб-вью. */
+.auth-transition {
+  display: contents;
+}
+.auth-tlayer {
+  transform-origin: 50% 48%;
+  will-change: transform, opacity, filter;
+}
+.auth-tlayer.is-out {
+  animation: xa-tunnel-out 0.62s cubic-bezier(0.55, 0, 0.75, 0.2) forwards;
+}
+.auth-tlayer.is-in {
+  animation: xa-tunnel-in 0.72s var(--ease-out) both;
+}
+@keyframes xa-tunnel-out {
+  0% {
+    transform: scale(1) translateY(0);
+    opacity: 1;
+    filter: blur(0);
+  }
+  55% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(0.8) translateY(-14px);
+    opacity: 0;
+    filter: blur(11px);
+  }
+}
+@keyframes xa-tunnel-in {
+  0% {
+    transform: scale(0.84) translateY(18px);
+    opacity: 0;
+    filter: blur(12px);
+  }
+  58% {
+    opacity: 1;
+    filter: blur(0);
+  }
+  100% {
+    transform: scale(1) translateY(0);
+    opacity: 1;
+    filter: blur(0);
+  }
+}
+
+/* Световой «пробой» на смене экрана — возникает в момент свопа. */
+.xa-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  overflow: hidden;
+}
+.xa-veil::before {
+  content: "";
+  position: absolute;
+  left: -30%;
+  right: -30%;
+  top: 50%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, #ffda24 22%, #fff 50%, #ff8a24 78%, transparent);
+  box-shadow: 0 0 40px 8px rgba(255, 150, 40, 0.55);
+  transform: translateY(-50%) scaleX(0);
+  animation: xa-flare 0.72s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.xa-veil::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    180deg,
+    rgba(255, 138, 36, 0.1) 0px,
+    rgba(255, 138, 36, 0.1) 1px,
+    transparent 1px,
+    transparent 5px
+  );
+  opacity: 0;
+  animation: xa-scan 0.72s ease-out both;
+}
+@keyframes xa-flare {
+  0% {
+    transform: translateY(-50%) scaleX(0);
+    opacity: 0;
+  }
+  28% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(-50%) scaleX(1);
+    opacity: 0;
+  }
+}
+@keyframes xa-scan {
+  0% {
+    opacity: 0;
+    transform: translateY(-6%);
+  }
+  20% {
+    opacity: 0.5;
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(6%);
+  }
+}
+
+/* =========================================================================
+   3. КАРКАС
+   ========================================================================= */
+.xa-split {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 1fr;
+  align-items: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  width: 100%;
+}
+
+.xa-showcase {
+  display: none;
+}
+
+.xa-main {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 26px 16px calc(22px + env(safe-area-inset-bottom, 0px));
+}
+
+/* =========================================================================
+   КАРТОЧКА
+   ========================================================================= */
+.xa-cardwrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+/* Карточка «выезжает» в момент, когда шторка уходит. */
+.xa-scene.is-revealed .xa-cardwrap {
+  animation: xa-card-in 0.75s var(--ease-out) both;
+}
+@keyframes xa-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(26px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.xa-card {
+  position: relative;
+  width: 100%;
+  max-width: 408px;
+  border-radius: 30px;
+  padding: 22px 18px 20px;
+  background: linear-gradient(180deg, rgba(40, 40, 40, 0.9) 0%, rgba(26, 26, 26, 0.96) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 40px 90px -40px rgba(0, 0, 0, 0.95),
+    0 0 0 1px rgba(255, 107, 0, 0.06),
+    0 0 60px -20px rgba(255, 107, 0, 0.16);
+  isolation: isolate;
+}
+/* Горячая кромка по контуру (gradient border, 1px). */
+.xa-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    145deg,
+    rgba(255, 138, 36, 0.65),
+    rgba(255, 218, 36, 0.2) 26%,
+    rgba(255, 255, 255, 0.05) 55%,
+    rgba(255, 107, 0, 0.42) 100%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+.xa-card-glow {
+  position: absolute;
+  z-index: -1;
+  left: 50%;
+  top: -70px;
+  width: 260px;
+  height: 150px;
+  transform: translateX(-50%);
+  background: radial-gradient(circle, rgba(255, 138, 36, 0.36), transparent 70%);
+  filter: blur(30px);
+  pointer-events: none;
+}
+
+.xa-card-body {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.xa-legal {
+  max-width: 380px;
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.3);
+}
+
+/* ---------- Мобильный герой в карточке ---------- */
+.xa-mobile-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 18px;
+}
+.xa-mobile-top {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+}
+.xa-mobile-top img {
+  width: 62px;
+  height: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 8px 20px rgba(255, 107, 0, 0.35));
+}
+.xa-mobile-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #ffcf8a;
+  background: rgba(255, 138, 36, 0.12);
+  border: 1px solid rgba(255, 138, 36, 0.3);
+}
+.xa-mobile-title {
+  margin: 0;
+  font-family: var(--xa-mono);
+  font-size: 25px;
+  line-height: 1.04;
+  letter-spacing: -0.005em;
+  text-transform: uppercase;
+  color: #fff;
+}
+.xa-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.xa-meta > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: rgba(255, 255, 255, 0.6);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  animation: xa-rise 0.6s var(--ease-out) both;
+}
+.xa-meta > span svg {
+  color: var(--xa-hot);
+}
+
+/* =========================================================================
+   ТИПОГРАФИКА ФОРМЫ
+   ========================================================================= */
+.xa-head {
+  text-align: center;
+  margin-bottom: 18px;
+}
+.xa-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px 5px 9px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #ffcf8a;
+  background: rgba(255, 138, 36, 0.1);
+  border: 1px solid rgba(255, 138, 36, 0.26);
+}
+.xa-eyebrow svg {
+  color: var(--xa-hot);
+}
+.xa-title {
+  margin: 13px 0 6px;
+  font-family: var(--xa-mono);
+  font-size: 26px;
+  line-height: 1.06;
+  font-weight: 400;
+  letter-spacing: 0.005em;
+  text-transform: uppercase;
+  color: #fff;
+}
+.xa-title em {
+  font-style: normal;
+  background: linear-gradient(96deg, #ff8a24 10%, #ffda24 78%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.xa-sub {
+  margin: 0 auto;
+  max-width: 290px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--xa-mute);
+}
+
+/* ---------- Кнопки ---------- */
+.xa-socials {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  width: 100%;
+}
+
+.xa-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 50px;
+  padding: 13px 16px;
+  border: 1px solid transparent;
+  border-radius: 16px;
+  font-family: "Plus Jakarta Sans", sans-serif;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  text-decoration: none;
+  overflow: hidden;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform 0.16s var(--ease-out),
+    box-shadow 0.24s ease,
+    background 0.2s ease,
+    border-color 0.2s ease,
+    opacity 0.2s ease;
+}
+.xa-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.xa-btn:not(:disabled):active {
+  transform: scale(0.987);
+}
+.xa-btn:focus-visible {
+  outline: 2px solid rgba(255, 138, 36, 0.8);
+  outline-offset: 2px;
+}
+
+.xa-btn-ghost,
+.xa-btn-google {
+  color: #f4f4f4;
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+.xa-btn-ghost:hover:not(:disabled),
+.xa-btn-google:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.xa-btn-tg {
+  color: #fff;
+  background: linear-gradient(180deg, rgba(43, 171, 238, 0.24), rgba(43, 171, 238, 0.1));
+  border-color: rgba(43, 171, 238, 0.48);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+.xa-btn-tg:hover:not(:disabled) {
+  background: linear-gradient(180deg, rgba(43, 171, 238, 0.34), rgba(43, 171, 238, 0.16));
+}
+
+/* Главная кнопка: градиент гайдлайнов + «прошивающий» блик. */
+.xa-btn-primary {
+  color: #17100a;
+  font-weight: 800;
+  background: linear-gradient(-34deg, #ff8a24, #ffda24);
+  box-shadow:
+    0 16px 34px -16px rgba(255, 107, 0, 0.85),
+    inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+.xa-btn-primary::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 22%, rgba(255, 255, 255, 0.55) 46%, transparent 64%);
+  transform: translateX(-130%);
+  animation: xa-shine 5s ease-in-out infinite 1.2s;
+  pointer-events: none;
+}
+.xa-btn-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    0 22px 44px -18px rgba(255, 107, 0, 0.95),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+@keyframes xa-shine {
+  0%,
+  54% {
+    transform: translateX(-130%);
+  }
+  76%,
+  100% {
+    transform: translateX(130%);
+  }
+}
+
+.xa-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0 14px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.34);
+}
+.xa-divider::before,
+.xa-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.16), transparent);
+}
+
+/* ---------- Поля ---------- */
+.xa-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.xa-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 52px;
+  padding: 0 14px;
+  border-radius: 16px;
+  background: rgba(18, 18, 18, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.24s ease,
+    background 0.18s ease;
+}
+.xa-field:hover {
+  border-color: rgba(255, 255, 255, 0.18);
+}
+.xa-field.is-focused {
+  border-color: rgba(255, 138, 36, 0.72);
+  background: rgba(24, 22, 20, 0.92);
+  box-shadow:
+    0 0 0 3px rgba(255, 138, 36, 0.14),
+    0 12px 30px -18px rgba(255, 107, 0, 0.9);
+}
+.xa-field.is-invalid {
+  border-color: rgba(255, 90, 90, 0.62);
+}
+.xa-field-icon {
+  flex-shrink: 0;
+  color: rgba(255, 255, 255, 0.38);
+  transition: color 0.18s ease;
+}
+.xa-field.is-focused .xa-field-icon {
+  color: var(--xa-hot);
+}
+.xa-input {
+  flex: 1;
+  min-width: 0;
+  height: 50px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #fff;
+  font-family: "Plus Jakarta Sans", sans-serif;
+  font-size: 15px;
+  font-weight: 500;
+  caret-color: var(--xa-hot);
+}
+.xa-input::placeholder {
+  color: rgba(255, 255, 255, 0.32);
+  font-weight: 400;
+}
+.xa-input:-webkit-autofill,
+.xa-input:-webkit-autofill:hover,
+.xa-input:-webkit-autofill:focus {
+  -webkit-text-fill-color: #fff;
+  -webkit-box-shadow: 0 0 0 1000px #141414 inset;
+  caret-color: #fff;
+  transition: background-color 9999s ease-in-out 0s;
+}
+
+.xa-field-action {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  margin-right: -6px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.42);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: color 0.16s ease, background 0.16s ease;
+}
+.xa-field-action:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+/* Индикатор надёжности пароля. */
+.xa-strength {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -1px 2px 1px;
+  animation: xa-rise 0.24s ease both;
+}
+.xa-strength-track {
+  display: flex;
+  gap: 4px;
+  flex: 1;
+}
+.xa-strength-seg {
+  height: 3px;
+  flex: 1;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.1);
+  transition: background 0.3s ease;
+}
+.xa-strength-seg.on-1 {
+  background: #ff5a5a;
+}
+.xa-strength-seg.on-2 {
+  background: #ffda24;
+}
+.xa-strength-seg.on-3 {
+  background: #22c55e;
+}
+.xa-strength-label {
+  min-width: 66px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  text-align: right;
+  color: rgba(255, 255, 255, 0.45);
+}
+
+.xa-caps {
+  margin: -2px 2px 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #ffda24;
+  animation: xa-rise 0.2s ease both;
+}
+
+.xa-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: left;
+  color: #ffb3b3;
+  background: rgba(255, 90, 90, 0.1);
+  border: 1px solid rgba(255, 90, 90, 0.3);
+  animation: xa-shake 0.42s ease both, xa-rise 0.24s ease both;
+}
+.xa-error > svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: #ff5a5a;
+}
+@keyframes xa-shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  16% {
+    transform: translateX(-5px);
+  }
+  32% {
+    transform: translateX(4px);
+  }
+  48% {
+    transform: translateX(-3px);
+  }
+  64% {
+    transform: translateX(2px);
+  }
+  82% {
+    transform: translateX(-1px);
+  }
+}
+@keyframes xa-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------- Низ карточки ---------- */
+.xa-switch {
+  margin: 16px auto 0;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.6);
+  font-family: "Plus Jakarta Sans", sans-serif;
+  font-size: 12.5px;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: color 0.16s ease, background 0.16s ease;
+}
+.xa-switch b {
+  color: #ffb45c;
+  font-weight: 700;
+}
+.xa-switch:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.xa-hint {
+  margin: 12px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.36);
+}
+
+.xa-spin {
+  animation: xa-spin 0.85s linear infinite;
+}
+@keyframes xa-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- Приглашение ---------- */
+.xa-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.xa-path {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 11px 12px;
+  text-align: left;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
+}
+.xa-path:hover {
+  border-color: rgba(255, 138, 36, 0.3);
+  background: rgba(255, 255, 255, 0.05);
+  transform: translateY(-1px);
+}
+.xa-path-ic {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+}
+.xa-path-ic.is-managed {
+  color: #36c5f0;
+  background: rgba(54, 197, 240, 0.14);
+}
+.xa-path-ic.is-standalone {
+  color: #ff8a24;
+  background: rgba(255, 138, 36, 0.16);
+}
+.xa-path b {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #fff;
+}
+.xa-path span {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+/* Поле кода: «аналоговое табло» — моноширинно, с разрядкой. */
+.xa-field-code .xa-input {
+  font-family: var(--xa-mono);
+  font-size: 19px;
+  letter-spacing: 3px;
+  text-transform: uppercase;
+}
+.xa-field-code .xa-input::placeholder {
+  letter-spacing: 2.4px;
+  color: rgba(255, 255, 255, 0.24);
+}
+
+/* =========================================================================
+   ВИТРИНА (десктоп)
+   ========================================================================= */
+.xa-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: "Plus Jakarta Sans", sans-serif;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: #fff;
+  animation: xa-rise 0.7s var(--ease-out) both;
+}
+.xa-brand img {
+  width: 44px;
+  height: 28px;
+  object-fit: contain;
+}
+.xa-brand span > span {
+  color: var(--xa-hot);
+}
+.xa-brand em {
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: rgba(255, 255, 255, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.xa-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px 5px 9px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: #ffcf8a;
+  background: rgba(255, 138, 36, 0.1);
+  border: 1px solid rgba(255, 138, 36, 0.26);
+  animation: xa-rise 0.7s var(--ease-out) both 0.08s;
+}
+
+/* Огромная типографика: GG Zaglav, «впритык», как в авангардных плакатах. */
+.xa-huge {
+  margin: 16px 0 0;
+  font-family: var(--xa-mono);
+  font-weight: 400;
+  /* 4.4vw ≈ строка «ТРЕНИРОВКА» ровно по внутренней ширине колонки. */
+  font-size: clamp(40px, 4.4vw, 82px);
+  line-height: 0.86;
+  letter-spacing: -0.02em;
+  text-transform: uppercase;
+  color: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.xa-huge-line {
+  display: block;
+  overflow: visible;
+  animation: xa-line-in 0.95s var(--ease-out) both;
+}
+.xa-huge-line.l0 {
+  animation-delay: 0.12s;
+  background: linear-gradient(180deg, #ffffff 40%, rgba(255, 255, 255, 0.62));
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.xa-huge-line.l1 {
+  animation-delay: 0.24s;
+  background: linear-gradient(96deg, #ff8a24, #ffda24 72%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.xa-huge-line.l2 {
+  animation-delay: 0.36s;
+}
+@keyframes xa-line-in {
+  from {
+    opacity: 0;
+    transform: translateY(26px) skewY(3deg);
+    clip-path: inset(0 0 100% 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    clip-path: inset(0 0 -10% 0);
+  }
+}
+
+/* Смена слова в последней строке (аналоговое табло). */
+.word-flip {
+  display: inline-flex;
+  overflow: hidden;
+  vertical-align: bottom;
+  min-height: 0.9em;
+}
+.word-flip-inner {
+  display: inline-flex;
+}
+.word-flip-char {
+  display: inline-block;
+  animation: xa-char-in 0.46s var(--ease-out) both;
+  will-change: transform, opacity;
+}
+.word-flip.is-leaving .word-flip-char {
+  animation: xa-char-out 0.34s cubic-bezier(0.5, 0, 0.8, 0.3) both;
+}
+@keyframes xa-char-in {
+  from {
+    opacity: 0;
+    transform: translateY(70%) rotateX(-70deg);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes xa-char-out {
+  to {
+    opacity: 0;
+    transform: translateY(-80%) rotateX(60deg);
+  }
+}
+
+.xa-lede {
+  max-width: 42ch;
+  margin: 20px 0 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: rgba(255, 255, 255, 0.56);
+  animation: xa-rise 0.8s var(--ease-out) both 0.42s;
+}
+
+/* Анатомическая панель: 3D/2D мышцы + анимированная статистика */
+.xa-muscle-panels {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 458px;
+  margin-top: 4px;
+  animation: xa-rise 0.9s var(--ease-out) both 0.5s;
+}
+
+.xa-muscle {
+  position: relative;
+  border-radius: 18px;
+  background: linear-gradient(145deg, rgba(28, 28, 28, 0.86), rgba(16, 16, 16, 0.94));
+  border: 1px solid rgba(255, 138, 36, 0.18);
+  box-shadow: 0 26px 60px -36px rgba(0, 0, 0, 0.95), inset 0 0 0 1px rgba(255, 138, 36, 0.04);
+  overflow: hidden;
+  min-height: 180px;
+}
+
+.xa-muscle-inner {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 14px;
+}
+
+.xa-muscle-viz {
+  flex: 1;
+  min-width: 0;
+  min-height: 120px;
+}
+
+.xa-muscle-viz .mb3d-loading {
+  min-height: 120px;
+}
+
+.xa-muscle-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.xa-muscle-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 10px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: rgba(255, 255, 255, 0.7);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  animation: xa-muscle-stat-in 0.6s var(--ease-out) both;
+  transition: background 0.3s ease;
+}
+.xa-muscle-stat:nth-child(1) { animation-delay: 0.1s; border-color: rgba(255, 138, 36, 0.25); background: rgba(255, 138, 36, 0.08); }
+.xa-muscle-stat:nth-child(2) { animation-delay: 0.22s; border-color: rgba(255, 218, 36, 0.2); background: rgba(255, 218, 36, 0.06); }
+.xa-muscle-stat:nth-child(3) { animation-delay: 0.34s; border-color: rgba(255, 94, 0, 0.2); background: rgba(255, 94, 0, 0.06); }
+.xa-muscle-stat svg { color: var(--xa-hot); }
+
+@keyframes xa-muscle-stat-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+
+.xa-muscle-energy {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: row;
+  gap: 6px;
+  padding: 0 10px;
+  align-items: end;
+  opacity: 0.18;
+}
+
+.xa-muscle-energy span {
+  display: block;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(0deg, transparent 10%, #ff8a24 50%, transparent 90%);
+  animation: xa-muscle-energy-pulse 2.4s ease-in-out infinite;
+}
+.xa-muscle-energy span:nth-child(even) {
+  background: linear-gradient(0deg, transparent 10%, #ffda24 50%, transparent 90%);
+  animation-delay: 0.4s;
+}
+@keyframes xa-muscle-energy-pulse {
+  0%, 100% { height: 6px; opacity: 0.3; }
+  50% { height: 42px; opacity: 1; }
+}
+
+/* =========================================================================
+   АДАПТИВ
+   ========================================================================= */
+@media (min-width: 1024px) {
+  .xa-scene {
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+  }
+  .xa-split {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    height: 100%;
+    min-height: 0;
+  }
+  .xa-showcase {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    height: 100%;
+    padding: clamp(26px, 4vh, 46px) clamp(32px, 5vw, 84px);
+    overflow: visible;
+  }
+  /* Внутренний слой задаёт ритм: базовый зазор + «пружины» между группами. */
+  .xa-showcase-in {
+    display: flex;
+    flex-direction: column;
+    gap: clamp(12px, 1.7vh, 22px);
+    min-height: 0;
+  }
+  .xa-showcase-in > .xa-copy {
+    display: flex;
+    flex-direction: column;
+  }
+  .xa-showcase-in > .xa-muscle-panels {
+    margin-top: 0;
+  }
+  .xa-showcase-in > .xa-ticker {
+    margin-bottom: clamp(6px, 1.4vh, 18px);
+  }
+  .xa-showcase-in > .xa-foot {
+    margin-top: auto; /* футер всегда прижат к низу колонки */
+  }
+  .xa-main {
+    min-height: 0;
+    height: 100%;
+    padding: 36px clamp(24px, 4vw, 60px);
+    overflow-y: auto;
+  }
+  .xa-card {
+    max-width: 434px;
+    padding: 30px 28px 26px;
+  }
+  /* На десктопе смысл экрана несёт витрина: в карточке оставляем только
+     «шапку» с логотипом, без третьего заголовка-дубля. */
+  .xa-meta {
+    display: none;
+  }
+  .xa-mobile-hero {
+    flex-direction: row;
+    justify-content: flex-start;
+    align-items: center;
+    margin-bottom: 18px;
+  }
+  .xa-mobile-title {
+    display: none;
+  }
+  .xa-legal {
+    max-width: 434px;
+  }
+}
+
+/* На широких экранах кегль уже рассчитан от vw — отдельный оверрайд не нужен. */
+
+@media (min-width: 640px) and (max-width: 1023px) {
+  .xa-card {
+    max-width: 448px;
+    padding: 30px 26px 24px;
+  }
+  .xa-mobile-title {
+    font-size: 30px;
+  }
+}
+
+@media (max-width: 767px) {
+  .xa-input {
+    font-size: 16px; /* iOS: меньше 16px → авто-зум */
+  }
+}
+
+@media (max-width: 390px) {
+  .xa-card {
+    padding: 20px 15px 18px;
+    border-radius: 26px;
+  }
+  .xa-mobile-title {
+    font-size: 26px;
+  }
+  .xa-title {
+    font-size: 26px;
+  }
+  .xa-huge {
+    font-size: 46px;
+  }
+}
+
+/* Плоский, но осмысленный режим для reduced-motion. */
+@media (prefers-reduced-motion: reduce) {
+  .xa-scene *,
+  .xa-scene *::before,
+  .xa-scene *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+/* =========================================================================
+   4. ДОПОЛНИТЕЛЬНЫЕ СЛОИ (призрачная типографика, кольца, развёртка)
+   ========================================================================= */
+
+/* «Призрачная» надпись за карточкой: 20vw, контурная, едет от курсора. */
+.xa-ghost {
+  position: absolute;
+  left: 68%;
+  top: 34%;
+  font-family: var(--xa-mono);
+  font-size: clamp(140px, 21vw, 300px);
+  line-height: 0.8;
+  letter-spacing: -0.04em;
+  color: transparent;
+  -webkit-text-stroke: 1px rgba(255, 255, 255, 0.075);
+  transform: translate3d(calc(-50% + var(--mx, 0) * 14px), calc(-50% + var(--my, 0) * 14px), 0);
+  transition: transform 0.6s var(--ease-out);
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+}
+
+/* Два тонких кольца-«орбиты»: медленно вращаются, дают глубину. */
+.xa-ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 138, 36, 0.16);
+  pointer-events: none;
+}
+.xa-ring-a {
+  width: 78vmin;
+  height: 78vmin;
+  left: -18vmin;
+  top: -22vmin;
+  border-style: dashed;
+  animation: xa-spin 90s linear infinite;
+}
+.xa-ring-b {
+  width: 52vmin;
+  height: 52vmin;
+  right: -10vmin;
+  bottom: 4vmin;
+  border-color: rgba(255, 218, 36, 0.12);
+  animation: xa-spin 64s linear infinite reverse;
+}
+
+/* Тонкая горизонтальная «развёртка» — CRT-ностальгия. */
+.xa-scanline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 34vh;
+  top: -34vh;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(255, 138, 36, 0.05) 45%,
+    rgba(255, 218, 36, 0.08) 50%,
+    rgba(255, 138, 36, 0.05) 55%,
+    transparent 100%
+  );
+  animation: xa-sweep 9s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  opacity: 0.7;
+}
+@keyframes xa-sweep {
+  0% {
+    transform: translateY(0);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.8;
+  }
+  82% {
+    opacity: 0.8;
+  }
+  100% {
+    transform: translateY(140vh);
+    opacity: 0;
+  }
+}
+
+/* Мини-график 1RM (декоративный). */
+/* Лента упражнений. */
+.xa-ticker {
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+}
+.xa-ticker-row {
+  display: flex;
+  gap: 14px;
+  width: max-content;
+  animation: xa-ticker 26s linear infinite;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.24em;
+  color: rgba(255, 255, 255, 0.28);
+}
+.xa-ticker-row i {
+  color: var(--xa-hot);
+  font-style: normal;
+}
+@keyframes xa-ticker {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xa-scanline,
+  .xa-ring,
+  .xa-ticker-row {
+    animation: none;
+  }
+}

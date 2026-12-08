@@ -33,6 +33,27 @@ class ExerciseCreate(BaseModel):
     equipment: Optional[str] = None
     category: Optional[str] = None  # compound | isolation
     owner_telegram_id: Optional[int] = None
+    # Конструктор упражнения: синонимы названия, вариация и тип веса.
+    aliases: List[str] = Field(default_factory=list)
+    parent_slug: Optional[str] = None   # вариация базового упражнения
+    variation_label: Optional[str] = None
+    weight_type: Optional[str] = None   # kg | bodyweight | band | machine_stack
+    description: Optional[str] = None
+    created_by_constructor: bool = False
+
+
+class ExerciseUpdate(BaseModel):
+    """Правка упражнения в конструкторе: любое подмножество полей."""
+    name: Optional[str] = None
+    muscle_groups: Optional[List[str]] = None
+    secondary_groups: Optional[List[str]] = None
+    equipment: Optional[str] = None
+    category: Optional[str] = None
+    weight_type: Optional[str] = None
+    aliases: Optional[List[str]] = None
+    parent_slug: Optional[str] = None
+    variation_label: Optional[str] = None
+    description: Optional[str] = None
 
 
 class Exercise(BaseModel):
@@ -49,6 +70,12 @@ class Exercise(BaseModel):
     is_builtin: bool = False
     owner_telegram_id: Optional[int] = None
     created_at: datetime = Field(default_factory=_now)
+    aliases: List[str] = Field(default_factory=list)
+    parent_slug: Optional[str] = None
+    variation_label: Optional[str] = None
+    description: Optional[str] = None
+    created_by_constructor: bool = False
+    updated_at: Optional[datetime] = None
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +88,12 @@ class SetScheme(BaseModel):
     weight: Optional[float] = None
     sets: int = 1
     reps: int = 1
+    # Комментарий к группе подходов: «с помощью в конце», «пояс», «до отказа».
+    # Хранится дословно (импорт заметок тренера, ручные пометки).
+    notes: Optional[str] = None
+    # Дроп-сет: 1 — ступень, с которой начали сброс веса, 2 — продолжение той же
+    # серии без отдыха. None — обычная группа подходов.
+    drop: Optional[int] = None
 
 
 class ProgramExercise(BaseModel):
@@ -189,7 +222,7 @@ class Plan(BaseModel):
     coach_telegram_id: Optional[int] = None
     source_template_id: Optional[str] = None
     name: str
-    status: str = "active"                    # active | paused | completed
+    status: str = "active"                    # active | paused | completed | archived | draft
     start_date: Optional[str] = None
     current_week: int = 1
     weeks: List[ProgramWeek] = Field(default_factory=list)
@@ -227,6 +260,7 @@ class SessionSet(BaseModel):
     sets: int = 1
     reps: int = 1
     percent_1rm: Optional[float] = None
+    notes: Optional[str] = None          # комментарий к группе подходов
 
 
 class SetLog(BaseModel):
@@ -239,6 +273,7 @@ class SetLog(BaseModel):
     weight: Optional[float] = None       # рабочий вес (план → факт)
     reps: int = 0                        # повторы (план → факт)
     percent_1rm: Optional[float] = None  # % от 1ПМ (справочно)
+    notes: Optional[str] = None          # комментарий к подходу («с помощью в конце»)
     done: bool = False                   # подход выполнен
     skipped: bool = False                # подход пропущен
 
@@ -384,7 +419,14 @@ class DiaryExerciseIn(BaseModel):
     lift_group: Optional[str] = None
     is_accessory: bool = False
     rest_seconds: Optional[int] = None
+    notes: Optional[str] = None         # заметка тренера/атлета к упражнению
     sets_scheme: List[SetScheme] = Field(default_factory=list)  # weight × sets × reps
+    # Разбор заметок тренера: другие написания того же упражнения и привязка
+    # вариации к базовому названию («сгибание голени лёжа» → «… в паузу»).
+    aliases: List[str] = Field(default_factory=list)
+    name_aliases: List[str] = Field(default_factory=list)
+    variation_of: Optional[str] = None
+    variation_label: Optional[str] = None
 
 
 class DiarySessionCreate(BaseModel):
@@ -394,6 +436,11 @@ class DiarySessionCreate(BaseModel):
     notes: Optional[str] = None
     raw_input: Optional[str] = None     # исходный текст (если разбирали ИИ)
     source_input: Optional[str] = "quick"  # quick | text | photo
+    # in_progress — тренировка пишется в реальном времени; finished — запись после/итог.
+    status: Optional[str] = "finished"
+    # Идемпотентность создания: повторный POST с тем же ключом возвращает уже
+    # созданную запись вместо дубликата (двойной тап / ретрай после таймаута).
+    client_key: Optional[str] = None
     exercises: List[DiaryExerciseIn] = Field(default_factory=list)
 
 
@@ -402,7 +449,28 @@ class DiarySessionUpdate(BaseModel):
     title: Optional[str] = None
     rpe: Optional[float] = None
     notes: Optional[str] = None
+    status: Optional[str] = None        # in_progress | finished
     exercises: Optional[List[DiaryExerciseIn]] = None
+    # Оптимистичная блокировка: если клиент прислал version, а запись уже
+    # изменилась (другое устройство/тренер), сервер отвечает 409.
+    version: Optional[int] = None
+
+
+class AutoPlanReq(BaseModel):
+    """Параметры автоматического подбора тренировочного плана."""
+    goal: Optional[str] = "hypertrophy"       # hypertrophy | strength | powerlifting | general
+    experience: Optional[str] = None          # beginner | intermediate | advanced
+    weeks: int = 6
+    days_per_week: int = 3
+    periodization: Optional[str] = "linear"  # linear | undulating | block
+    include_new_exercises: bool = True
+    new_exercises_per_week: int = 2
+    deload_every: int = 4                     # 0 — без разгрузки
+    start_date: Optional[str] = None
+    use_plan_training_days: bool = True
+    name: Optional[str] = None
+    publish: bool = False
+    notes: Optional[str] = None
 
 
 class DiaryProfileUpdate(BaseModel):
@@ -427,6 +495,75 @@ class DiaryChatReq(BaseModel):
 
 class DiaryNextReq(BaseModel):
     hint: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Калибровка — пошаговый подбор рабочего веса упражнения
+# ---------------------------------------------------------------------------
+class CalibrationAttempt(BaseModel):
+    """Одна попытка в процедуре калибровки."""
+    model_config = ConfigDict(extra="ignore")
+
+    weight: float                  # кг
+    reps: int                      # выполнено повторов
+    rpe: Optional[float] = None    # 1-10
+    feeling: Optional[str] = None  # light | target | heavy | failed
+    assessment: Optional[str] = None  # AI-оценка
+    suggested_next_weight: Optional[float] = None
+    timestamp: datetime = Field(default_factory=_now)
+
+
+class CalibrationPoint(BaseModel):
+    """Калибровочная точка — результат подбора рабочего веса упражнения."""
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(default_factory=_uuid)
+    athlete_telegram_id: int
+    exercise_slug: str
+    exercise_name: str
+    coach_telegram_id: Optional[int] = None
+
+    # Целевые параметры
+    target_min_reps: int = 6
+    target_max_reps: int = 8
+    target_rpe: float = 7.5
+
+    # Результат калибровки
+    working_weight: Optional[float] = None
+    working_reps: Optional[int] = None
+    working_rpe: Optional[float] = None
+
+    # История попыток
+    attempts: List[CalibrationAttempt] = Field(default_factory=list)
+    attempt_count: int = 0
+
+    # Статус
+    status: str = "in_progress"  # in_progress | completed | superseded | archived
+
+    # Привязка
+    session_id: Optional[str] = None
+    plan_id: Optional[str] = None
+
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+    calibrated_at: Optional[datetime] = None
+
+
+class CalibrationStartReq(BaseModel):
+    exercise_slug: str
+    target_min_reps: int = 6
+    target_max_reps: int = 8
+    target_rpe: float = 7.5
+    start_weight: Optional[float] = None  # если тренер хочет начать с конкретного веса
+    athlete_telegram_id: Optional[int] = None  # если калибрует тренер за клиента
+
+
+class CalibrationAttemptReq(BaseModel):
+    weight: float
+    reps: int
+    rpe: Optional[float] = None
+    feeling: Optional[str] = None  # light | target | heavy | failed
+    athlete_telegram_id: Optional[int] = None  # если калибрует тренер за клиента
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +598,12 @@ class InviteCode(BaseModel):
     status: str = "active"              # active | revoked | expired
     expires_at: Optional[str] = None
     note: Optional[str] = None
+    # «Карманный»/именной инвайт: привязка к созданному тренером placeholder-клиенту.
+    # При активации кода регистрирующимся пользователем данные placeholder'а
+    # (история тренировок, план, связи) переносятся на него автоматически.
+    target_athlete_telegram_id: Optional[int] = None
+    claimed_by_telegram_id: Optional[int] = None
+    claimed_at: Optional[str] = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 
@@ -541,3 +684,58 @@ class CardioPhotoReq(BaseModel):
 
     photo_ref: Optional[str] = None
 
+
+
+# ---------------------------------------------------------------------------
+# Импорт истории тренировок из заметок тренера (coach notes → workout history)
+# ---------------------------------------------------------------------------
+class NoteImportTextReq(BaseModel):
+    """Текст заметки на входе ИИ-разбора."""
+    text: str
+    client_name: Optional[str] = None          # подсказка, если имени нет в тексте
+    athlete_telegram_id: Optional[int] = None  # заранее выбранный подопечный
+
+
+class NoteImportWorkout(BaseModel):
+    """Одна тренировка в системном виде (результат ИИ/правки тренера)."""
+    model_config = ConfigDict(extra="ignore")
+
+    client_name: Optional[str] = None
+    date: Optional[str] = None
+    title: Optional[str] = None
+    notes: Optional[str] = None
+    exercises: List[DiaryExerciseIn] = Field(default_factory=list)
+
+
+class NoteImportDraftUpdate(BaseModel):
+    """Правка черновика перед сохранением в историю."""
+    client_name: Optional[str] = None
+    workouts: Optional[List[NoteImportWorkout]] = None
+
+
+class NoteImportTarget(BaseModel):
+    """Куда прикрепить импортированную историю."""
+    type: str = "existing"                     # existing | new
+    athlete_telegram_id: Optional[int] = None
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    phone: Optional[str] = None
+    note: Optional[str] = None
+    preset: Optional[str] = "traincee"         # traincee | standalone
+    with_invite: bool = True                   # выпустить код доступа
+
+
+class NoteImportApplyReq(BaseModel):
+    draft_id: str
+    target: NoteImportTarget
+
+
+class CoachClientCreateReq(BaseModel):
+    """Создание подопечного тренером до регистрации клиента (placeholder)."""
+    first_name: str
+    last_name: Optional[str] = None
+    phone: Optional[str] = None
+    note: Optional[str] = None
+    preset: Optional[str] = "traincee"         # traincee | standalone
+    with_invite: bool = True
+    expires_days: int = 30

@@ -117,67 +117,6 @@
   margin: 0 0 12px -20px;
 }
 
-/* Background Jobs Bar — фоновые ИИ-задачи */
-.bg-jobs-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 10px;
-  margin-left: -20px;
-  padding: 6px 10px;
-  background: rgba(255, 138, 36, 0.08);
-  border-radius: 10px;
-}
-.bg-job-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border: none;
-  border-radius: 20px;
-  font-size: 12px;
-  line-height: 1.3;
-  cursor: pointer;
-  transition: background 0.15s, transform 0.1s;
-  background: rgba(255, 255, 255, 0.04);
-  color: rgba(255, 255, 255, 0.85);
-}
-.bg-job-chip.running {
-  background: rgba(255, 138, 36, 0.18);
-  color: #FFC107;
-}
-.bg-job-chip.done {
-  background: rgba(72, 199, 142, 0.15);
-  color: #48C78E;
-}
-.bg-job-chip.error {
-  background: rgba(255, 82, 82, 0.15);
-  color: #FF5252;
-}
-.bg-job-chip:hover {
-  transform: scale(1.02);
-  filter: brightness(1.15);
-}
-.bg-job-chip:active {
-  transform: scale(0.98);
-}
-.bg-job-label {
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.bg-job-status {
-  font-weight: 700;
-  font-size: 13px;
-}
-.bg-jobs-count {
-  font-size: 11px;
-  color: rgba(255, 255, 255, 0.5);
-  margin-left: 2px;
-}
-
 /* Greeting Row */
 .greeting-row {
   display: flex;
@@ -413,6 +352,7 @@
   text-transform: uppercase;
   letter-spacing: 0.02em;
 }
+.home-coach-avatar-plan.is-noplan { color: #FF8A24; }
 
 /* Typography */
 .text-jakarta-bold {
@@ -680,6 +620,54 @@
   color: rgba(255, 255, 255, 0.45);
   padding: 6px 0 4px;
 }
+
+/* Переключатель «Дневник / План» на главном экране тренера */
+.home-coach-tabs {
+  display: flex;
+  gap: 6px;
+  margin: 14px 0 10px;
+  padding: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 14px;
+}
+.home-coach-tab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 10px 12px;
+  border: none;
+  border-radius: 11px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.55);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+.home-coach-tab.active {
+  background: linear-gradient(-20deg, #FF8A24, #FFD24A);
+  color: #1c1c1c;
+  box-shadow: 0 4px 14px rgba(255, 138, 36, 0.22);
+}
+.home-coach-tab:active { transform: scale(0.985); }
+.home-coach-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0;
+  padding: 14px;
+  border-radius: 14px;
+  background: #242424;
+  border: 1px dashed rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.home-coach-hint svg { color: #FF8A24; flex-shrink: 0; }
 
 @media (max-width: 374px) {
   .home-coach-clients {

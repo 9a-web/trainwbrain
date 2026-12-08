@@ -12,8 +12,8 @@ import {
   ShieldAlert,
   ShieldCheck,
   UserCog,
-} from "lucide-react";
-import { toast } from "sonner";
+} from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import {
   getAdminSummary,
   getAdminUsers,

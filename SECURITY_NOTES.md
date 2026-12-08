@@ -7,7 +7,7 @@
 
 Файл `backend/.env` содержит хардкод токена бота:
 ```
-TELEGRAM_BOT_TOKEN=8483056076:AAHGZHKKx4cYgbzK3oPB435dcJ4hEiDUBBU
+TELEGRAM_BOT_TOKEN=<ОТОЗВАН 2026-12-08; хранится только в backend/.env.local>
 ```
 
 **Необходимые действия:**

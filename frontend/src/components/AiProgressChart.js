@@ -2,7 +2,7 @@ import React, { useMemo, useState } from "react";
 import {
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid,
 } from "recharts";
-import { TrendingUp } from "lucide-react";
+import { TrendingUp } from "@/lib/tabler-icons";
 
 const round1 = (v) => Math.round(v * 10) / 10;
 

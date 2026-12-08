@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<base href="/gpt/">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<meta name="theme-color" content="#0d0d10">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Codex">
+<title>Codex</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<div id="login" class="login hidden">
+  <div class="login-card">
+    <div class="login-logo">⌘</div>
+    <h1>Codex</h1>
+    <p class="login-sub">Введите пароль доступа</p>
+    <form id="login-form">
+      <input id="login-pass" type="password" placeholder="Пароль" autocomplete="current-password" required>
+      <button type="submit">Войти</button>
+    </form>
+    <p id="login-error" class="login-error"></p>
+  </div>
+</div>
+
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <button id="btn-menu" class="icon-btn" aria-label="Чаты">☰</button>
+    <div class="title">
+      <span class="title-main">Codex</span>
+      <span id="model-badge" class="badge">—</span>
+    </div>
+    <button id="btn-new" class="icon-btn" aria-label="Новый чат">＋</button>
+  </header>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <main id="messages" class="messages">
+    <div id="empty" class="empty">
+      <div class="empty-logo">⌘</div>
+      <h2>О чём поговорим?</h2>
+      <p>Codex на ключе ChatGPT Plus. Работает через прокси США.</p>
+      <div class="chips">
+        <button class="chip" data-prompt="Объясни, чем отличаются HTTP-прокси и SOCKS5. Кратко.">Прокси: HTTP vs SOCKS5</button>
+        <button class="chip" data-prompt="Напиши на Python функцию, которая читает CSV и считает сумму по колонке amount. С обработкой ошибок.">Функция на Python</button>
+        <button class="chip" data-prompt="Помоги составить SQL-запрос: есть таблицы users(id, name) и orders(id, user_id, total). Нужны пользователи без заказов.">SQL-запрос</button>
+      </div>
+    </div>
+  </main>
+
+  <div class="composer-wrap">
+    <form id="composer" class="composer">
+      <textarea id="input" rows="1" placeholder="Спросите что-нибудь…" autocomplete="off"></textarea>
+      <button id="btn-send" type="submit" class="send" aria-label="Отправить">↑</button>
+      <button id="btn-stop" type="button" class="send stop hidden" aria-label="Остановить">■</button>
+    </form>
+    <div class="hint"><span id="hint-status"></span></div>
+  </div>
+
+  <aside id="drawer" class="drawer">
+    <div class="drawer-head">
+      <span>Чаты</span>
+      <button id="btn-close-drawer" class="icon-btn" aria-label="Закрыть">✕</button>
+    </div>
+    <div id="threads" class="threads"></div>
+    <div class="drawer-foot">
+      <button id="btn-logout" class="link-btn">Выйти</button>
+    </div>
+  </aside>
+  <div id="scrim" class="scrim hidden"></div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

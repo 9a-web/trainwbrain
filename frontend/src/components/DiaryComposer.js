@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
-import { toast } from "sonner";
-import { Plus, X, Zap, PenLine, Search, GripVertical, Trash2 } from "lucide-react";
+import { toast } from "@/lib/toast";
+import { Plus, X, Zap, PenLine, Search, GripVertical, Trash2 } from "@/lib/tabler-icons";
 import {
   createDiarySession,
   diaryParse,
@@ -8,7 +8,16 @@ import {
   getExercises,
 } from "@/api";
 import { addBgJob, removeBgJob } from "@/hooks/useBackgroundJobs";
+import { apiErrorText } from "@/lib/apiError";
+import { useNavOverlay } from "@/context/NavChromeContext";
 import "@/components/Diary.css";
+
+const newClientKey = () => {
+  try {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  } catch (e) { /* fallback ниже */ }
+  return `d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+};
 
 const emptyGroup = () => ({ weight: "", sets: "3", reps: "10" });
 const emptyRow = () => ({ name: "", slug: null, muscle_group: null, is_accessory: false, groups: [emptyGroup()] });
@@ -46,6 +55,9 @@ const RPE_LABEL = {
 
 // Композер: запись выполненной тренировки. Способы — Быстро и Текст (ИИ).
 const DiaryComposer = ({ open, onClose, date, onSaved, prefill }) => {
+  // Композер записи — нижний лист: у него свои кнопки в футере, поверх которых
+  // раньше висела панель навигации.
+  useNavOverlay(open);
   const [tab, setTab] = useState("quick");
   const [rows, setRows] = useState([emptyRow()]);
   const [rpe, setRpe] = useState(null);
@@ -55,6 +67,8 @@ const DiaryComposer = ({ open, onClose, date, onSaved, prefill }) => {
   const [busy, setBusy] = useState(false);
   const [busyMsg, setBusyMsg] = useState("");
   const [catalog, setCatalog] = useState([]);
+  // Ключ идемпотентности текущего черновика: новый при открытии модалки.
+  const clientKeyRef = useRef(newClientKey());
 
   // Быстрый поиск по каталогу для авто-подстановки slug + группы мышц.
   const listRef = useRef(null);
@@ -201,6 +215,9 @@ const DiaryComposer = ({ open, onClose, date, onSaved, prefill }) => {
         notes: (notes || "").trim() || null,
         rpe: rpe || null,
         source_input: tab === "text" ? "text" : "quick",
+        // Идемпотентность: повторный запрос (двойной тап, ретрай после
+        // таймаута) не создаст вторую такую же запись.
+        client_key: clientKeyRef.current,
         exercises: exs,
       });
       toast.success("Тренировка записана");
@@ -208,7 +225,7 @@ const DiaryComposer = ({ open, onClose, date, onSaved, prefill }) => {
       onSaved && onSaved(session);
       onClose();
     } catch (e) {
-      toast.error(e?.response?.data?.detail || "Не удалось сохранить");
+      toast.error(apiErrorText(e, "Не удалось сохранить"));
     } finally {
       setBusy(false);
       setBusyMsg("");
@@ -234,7 +251,7 @@ const DiaryComposer = ({ open, onClose, date, onSaved, prefill }) => {
       setTab("quick");
       toast.success("Распознано — проверь и сохрани");
     } catch (e) {
-      toast.error(e?.response?.data?.detail || e.message || "Ошибка распознавания");
+      toast.error(apiErrorText(e, "Ошибка распознавания"));
     } finally {
       setBusy(false);
       setBusyMsg("");

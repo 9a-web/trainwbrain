@@ -1,0 +1,1065 @@
+/* =========================================================================
+   TWB Mindset AI — страница описания собственной модели проекта.
+   Тёмная поверхность #1C1C1C, карточки #242424, акцент — брендовый
+   оранжево-жёлтый градиент. Вся анимация чипа живёт на transform/opacity,
+   чтобы не грузить главный поток в Telegram WebView.
+   ========================================================================= */
+
+.mind-page {
+  position: relative;
+  min-height: 100vh;
+  min-height: 100dvh;
+  max-width: 600px;
+  margin: 0 auto;
+  /* Нижний отступ = высота плавающей панели навигации + воздух, иначе
+     последние блоки и футер уходят под неё. Число больше не магическое:
+     токен публикует NavChromeContext, 86px — фолбэк до первого измерения,
+     а на иммерсивных экранах токен сам становится нулём. */
+  padding: 0 20px calc(var(--twb-nav-space, 86px) + 28px);
+  background: #1c1c1c;
+  color: #fff;
+  overflow-x: hidden;
+  animation: twb-fade-in 0.35s ease both;
+}
+
+.mind-ambient {
+  position: absolute;
+  top: -160px;
+  left: 50%;
+  width: 420px;
+  height: 360px;
+  transform: translateX(-50%);
+  background: radial-gradient(circle, rgba(255, 138, 36, 0.16), transparent 68%);
+  filter: blur(34px);
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* ---------- Шапка ---------- */
+.mind-header {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 22px 0 14px;
+}
+
+.mind-back {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 auto;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: #262626;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+.mind-back:hover {
+  background: #2e2e2e;
+  border-color: rgba(255, 138, 36, 0.45);
+}
+.mind-back:active { transform: scale(0.96); }
+
+.mind-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.mind-header-title {
+  font-family: "Plus Jakarta Sans", sans-serif;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+}
+.mind-header-sub {
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.45);
+}
+.mind-version {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #ffce8a;
+  padding: 5px 9px;
+  border-radius: 999px;
+  background: rgba(255, 138, 36, 0.1);
+  border: 1px solid rgba(255, 138, 36, 0.24);
+}
+
+/* =========================================================================
+   HERO + ЧИП
+   ========================================================================= */
+.mind-hero {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 18px 16px 22px;
+  border-radius: 26px;
+  border: 1px solid rgba(255, 138, 36, 0.14);
+  background:
+    radial-gradient(120% 80% at 50% 0%, rgba(255, 138, 36, 0.11), transparent 62%),
+    linear-gradient(180deg, #212121 0%, #1b1b1b 100%);
+  overflow: hidden;
+  isolation: isolate;
+  animation: twb-fade-up 0.5s ease both;
+}
+
+.mind-hero-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #ffce8a;
+  background: rgba(255, 138, 36, 0.1);
+  border: 1px solid rgba(255, 138, 36, 0.26);
+  margin-bottom: 4px;
+}
+
+/* ---------- Сцена с чипом ---------- */
+.mind-stage {
+  position: relative;
+  width: 100%;
+  max-width: 340px;
+  height: 268px;
+  margin: 6px auto 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  --phase: #ffb067;
+  --phase-soft: rgba(255, 176, 103, 0.55);
+}
+.mind-stage[data-phase="process"] {
+  --phase: #ff8a24;
+  --phase-soft: rgba(255, 138, 36, 0.6);
+}
+.mind-stage[data-phase="output"] {
+  --phase: #ffda24;
+  --phase-soft: rgba(255, 218, 36, 0.55);
+}
+
+/* сетка-подложка «платы» */
+.mind-stage-grid {
+  position: absolute;
+  inset: 12% 2%;
+  border-radius: 20px;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+  background-size: 22px 22px;
+  mask-image: radial-gradient(70% 60% at 50% 50%, #000 20%, transparent 78%);
+  -webkit-mask-image: radial-gradient(70% 60% at 50% 50%, #000 20%, transparent 78%);
+  opacity: 0.75;
+  pointer-events: none;
+}
+
+/* мягкое свечение под чипом — дышит в такт фазе */
+.mind-stage-halo {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 220px;
+  height: 220px;
+  margin: -110px 0 0 -110px;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--phase-soft), transparent 66%);
+  opacity: 0.28;
+  filter: blur(18px);
+  transition: background 0.6s ease;
+  animation: mind-halo 4.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+/* сканирующий луч по всей сцене */
+.mind-sweep {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  height: 1px;
+  top: 20%;
+  background: linear-gradient(90deg, transparent, var(--phase), transparent);
+  opacity: 0;
+  animation: mind-sweep 3.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.mind-corner {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid rgba(255, 138, 36, 0.4);
+  pointer-events: none;
+}
+.mind-corner.tl { top: 10px; left: 8px; border-right: 0; border-bottom: 0; border-radius: 6px 0 0 0; }
+.mind-corner.tr { top: 10px; right: 8px; border-left: 0; border-bottom: 0; border-radius: 0 6px 0 0; }
+.mind-corner.bl { bottom: 10px; left: 8px; border-right: 0; border-top: 0; border-radius: 0 0 0 6px; }
+.mind-corner.br { bottom: 10px; right: 8px; border-left: 0; border-top: 0; border-radius: 0 0 6px 0; }
+
+/* ---------- Трассы и пакеты данных ---------- */
+.mind-traces {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.mind-trace {
+  position: absolute;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.04), rgba(255, 138, 36, 0.28));
+  transition: opacity 0.5s ease, background 0.5s ease;
+  overflow: visible;
+}
+/* входящие — слева, заканчиваются под контактами чипа */
+.mind-trace.in {
+  left: 0;
+  width: calc(50% - 74px);
+}
+.mind-trace.in.t0 { top: 32%; }
+.mind-trace.in.t1 { top: 50%; }
+.mind-trace.in.t2 { top: 68%; }
+
+/* исходящие — справа */
+.mind-trace.out {
+  right: 0;
+  width: calc(50% - 74px);
+  background: linear-gradient(270deg, rgba(255, 255, 255, 0.04), rgba(255, 138, 36, 0.28));
+}
+.mind-trace.out.t0 { top: 32%; }
+.mind-trace.out.t1 { top: 50%; }
+.mind-trace.out.t2 { top: 68%; }
+
+/* вертикальные подводки сверху и снизу */
+.mind-trace.v {
+  width: 1px;
+  height: calc(50% - 74px);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 138, 36, 0.26));
+}
+.mind-trace.v.top { top: 0; }
+.mind-trace.v.bottom { bottom: 0; background: linear-gradient(0deg, rgba(255, 255, 255, 0.04), rgba(255, 138, 36, 0.26)); }
+.mind-trace.v.v1 { left: 42%; }
+.mind-trace.v.v2 { left: 58%; }
+
+.mind-packet {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--phase);
+  box-shadow: 0 0 10px 2px var(--phase-soft);
+  opacity: 0;
+  animation: mind-packet-in 2.6s linear infinite;
+}
+.mind-trace.out .mind-packet { animation-name: mind-packet-out; }
+
+.mind-trace.v .mind-packet {
+  left: 50%;
+  top: 0;
+  margin: -3px 0 0 -3px;
+  animation-name: mind-packet-down;
+}
+.mind-trace.v.bottom .mind-packet { animation-name: mind-packet-up; }
+
+/* видимость трасс по фазе */
+.mind-stage[data-phase="input"] .mind-trace.in,
+.mind-stage[data-phase="output"] .mind-trace.out { opacity: 1; }
+.mind-stage[data-phase="input"] .mind-trace.out,
+.mind-stage[data-phase="output"] .mind-trace.in { opacity: 0.2; }
+.mind-stage[data-phase="input"] .mind-trace.out .mind-packet,
+.mind-stage[data-phase="output"] .mind-trace.in .mind-packet { opacity: 0; }
+.mind-stage[data-phase="process"] .mind-trace.in,
+.mind-stage[data-phase="process"] .mind-trace.out { opacity: 0.35; }
+.mind-stage[data-phase="process"] .mind-packet { animation-duration: 3.4s; }
+
+/* ---------- Сам чип ---------- */
+.mind-chip {
+  position: relative;
+  width: 168px;
+  height: 168px;
+  z-index: 2;
+  animation: mind-chip-float 6s ease-in-out infinite;
+}
+
+.mind-pins {
+  position: absolute;
+  display: flex;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.mind-pins.top,
+.mind-pins.bottom {
+  left: 22px;
+  right: 22px;
+  height: 13px;
+}
+.mind-pins.top { top: 0; }
+.mind-pins.bottom { bottom: 0; }
+.mind-pins.left,
+.mind-pins.right {
+  top: 22px;
+  bottom: 22px;
+  width: 13px;
+  flex-direction: column;
+}
+.mind-pins.left { left: 0; }
+.mind-pins.right { right: 0; }
+
+.mind-pin {
+  flex: 0 0 auto;
+  width: 11px;
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(180deg, rgba(255, 138, 36, 0.5), rgba(255, 138, 36, 0.22));
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+  animation: mind-pin-pulse 3.4s ease-in-out infinite;
+  animation-delay: calc(var(--i) * 0.13s);
+}
+.mind-pins.left .mind-pin,
+.mind-pins.right .mind-pin {
+  width: 100%;
+  height: 11px;
+  background: linear-gradient(90deg, rgba(255, 138, 36, 0.5), rgba(255, 138, 36, 0.22));
+}
+.mind-pins.right .mind-pin {
+  background: linear-gradient(270deg, rgba(255, 138, 36, 0.5), rgba(255, 138, 36, 0.22));
+}
+.mind-pins.bottom .mind-pin {
+  background: linear-gradient(0deg, rgba(255, 138, 36, 0.5), rgba(255, 138, 36, 0.22));
+}
+
+.mind-chip-body {
+  position: absolute;
+  inset: 13px;
+  border-radius: 24px;
+  padding: 2px;
+  background: linear-gradient(150deg, rgba(255, 138, 36, 0.55), rgba(255, 255, 255, 0.08) 42%, rgba(255, 218, 36, 0.4));
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.55),
+    0 0 30px rgba(255, 138, 36, 0.16);
+}
+
+.mind-chip-die {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 22px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(90% 80% at 50% 0%, rgba(255, 138, 36, 0.16), transparent 60%),
+    linear-gradient(160deg, #2a2a2a 0%, #1a1a1a 100%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+.mind-chip-glow {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 130px;
+  height: 130px;
+  margin: -65px 0 0 -65px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 138, 36, 0.4), transparent 68%);
+  opacity: 0.5;
+  animation: mind-die-glow 3.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.mind-chip-logo {
+  position: relative;
+  z-index: 2;
+  width: 74%;
+  height: auto;
+  object-fit: contain;
+  opacity: 0.97;
+  filter: drop-shadow(0 2px 10px rgba(0, 0, 0, 0.65));
+  animation: mind-logo-pulse 3.4s ease-in-out infinite;
+}
+
+/* сканирующая полоса внутри кристалла */
+.mind-chip-scan {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 42%;
+  background: linear-gradient(180deg, transparent, rgba(255, 218, 36, 0.16) 70%, rgba(255, 218, 36, 0.42) 98%, transparent);
+  opacity: 0.55;
+  animation: mind-scan 3.4s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  pointer-events: none;
+}
+
+/* орбиты вокруг чипа */
+.mind-orbit {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  border-radius: 50%;
+  border: 1px dashed rgba(255, 138, 36, 0.18);
+  pointer-events: none;
+}
+.mind-orbit.o1 {
+  width: 214px;
+  height: 214px;
+  margin: -107px 0 0 -107px;
+  animation: mind-orbit 26s linear infinite;
+}
+.mind-orbit.o2 {
+  width: 250px;
+  height: 250px;
+  margin: -125px 0 0 -125px;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.05);
+  animation: mind-orbit-rev 40s linear infinite;
+}
+
+/* ---------- Подпись фазы ---------- */
+.mind-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 2px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.86);
+}
+.mind-phase-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--phase, #ff8a24);
+  box-shadow: 0 0 8px 1px rgba(255, 138, 36, 0.6);
+}
+.mind-phase-text { animation: twb-fade-in 0.3s ease both; }
+
+.mind-phase-bar {
+  position: relative;
+  width: 132px;
+  height: 2px;
+  margin: 8px 0 0;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+.mind-phase-bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #ff8a24, #ffda24);
+  animation: mind-phase-progress 3.4s linear forwards;
+}
+
+.mind-steps {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 14px 0 0;
+  flex-wrap: wrap;
+}
+.mind-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.4);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.02);
+  transition: color 0.35s ease, border-color 0.35s ease, background 0.35s ease;
+}
+.mind-step.active {
+  color: #1c1c1c;
+  background: linear-gradient(-34deg, #ff8a24, #ffda24);
+  border-color: transparent;
+  box-shadow: 0 4px 16px rgba(255, 138, 36, 0.28);
+}
+
+.mind-hero-title {
+  font-family: "GG Zaglav", "Plus Jakarta Sans", sans-serif;
+  font-size: 30px;
+  line-height: 1.05;
+  letter-spacing: 0.01em;
+  margin: 16px 0 8px;
+  background: linear-gradient(180deg, #ffffff 30%, #ffd9a8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.mind-hero-sub {
+  font-size: 13px;
+  line-height: 1.55;
+  color: rgba(255, 255, 255, 0.62);
+  max-width: 330px;
+}
+.mind-hero-tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 14px;
+}
+.mind-hero-tags span {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: rgba(255, 255, 255, 0.72);
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+/* =========================================================================
+   СЕКЦИИ
+   ========================================================================= */
+.mind-section {
+  position: relative;
+  z-index: 1;
+  margin-top: 26px;
+  animation: twb-fade-up 0.5s ease both;
+}
+
+.mind-eyebrow {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: #ff8a24;
+  margin-bottom: 7px;
+}
+.mind-h3 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+  margin-bottom: 10px;
+}
+.mind-p {
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+/* три мини-карточки */
+.mind-triple {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+}
+.mind-mini {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: #242424;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  border-left: 2px solid rgba(255, 138, 36, 0.55);
+}
+.mind-mini b {
+  font-size: 13px;
+  font-weight: 700;
+}
+.mind-mini span {
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+/* шаги цикла */
+.mind-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+.mind-flow-item {
+  position: relative;
+  display: flex;
+  gap: 13px;
+  padding: 14px 15px;
+  border-radius: 16px;
+  background: #242424;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  overflow: hidden;
+}
+.mind-flow-item::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: linear-gradient(180deg, #ff8a24, #ffda24);
+  opacity: 0.85;
+}
+.mind-flow-num {
+  font-family: "GG Zaglav", "Plus Jakarta Sans", sans-serif;
+  font-size: 22px;
+  line-height: 1;
+  color: rgba(255, 138, 36, 0.55);
+  flex: 0 0 auto;
+  padding-top: 1px;
+}
+.mind-flow-item b {
+  display: block;
+  font-size: 14px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.mind-flow-item p {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+/* сетка карточек */
+.mind-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+}
+.mind-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 13px 13px 14px;
+  border-radius: 16px;
+  background: #242424;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s ease;
+}
+.mind-card:hover {
+  background: #282828;
+  border-color: rgba(255, 138, 36, 0.35);
+  transform: translateY(-1px);
+}
+.mind-card-ic {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ff8a24;
+  background: rgba(255, 138, 36, 0.14);
+  margin-bottom: 2px;
+}
+.mind-card b {
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+.mind-card p {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+/* список применений */
+.mind-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 12px;
+  border-radius: 18px;
+  background: #242424;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  overflow: hidden;
+}
+.mind-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+}
+.mind-row:last-child { border-bottom: 0; }
+.mind-row-ic {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ff8a24;
+  background: rgba(255, 138, 36, 0.12);
+}
+.mind-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.mind-row-body b {
+  font-size: 13px;
+  font-weight: 700;
+}
+.mind-row-body span {
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.mind-note {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: rgba(255, 255, 255, 0.45);
+  padding-left: 11px;
+  border-left: 2px solid rgba(255, 138, 36, 0.35);
+}
+
+/* пример диалога */
+.mind-example {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.mind-bubble {
+  font-size: 13px;
+  line-height: 1.55;
+  padding: 12px 14px;
+  border-radius: 16px;
+  max-width: 92%;
+}
+.mind-bubble.user {
+  align-self: flex-end;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.8);
+  border-bottom-right-radius: 6px;
+}
+.mind-bubble.ai {
+  align-self: flex-start;
+  background:
+    radial-gradient(120% 100% at 0% 0%, rgba(255, 138, 36, 0.14), transparent 65%),
+    #242424;
+  border: 1px solid rgba(255, 138, 36, 0.22);
+  color: rgba(255, 255, 255, 0.78);
+  border-bottom-left-radius: 6px;
+}
+.mind-bubble-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #ffce8a;
+  margin-bottom: 6px;
+}
+
+/* принципы */
+.mind-principles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.mind-principle {
+  display: flex;
+  gap: 11px;
+  align-items: flex-start;
+  padding: 12px 13px;
+  border-radius: 14px;
+  background: #242424;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+.mind-check {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #1c1c1c;
+  background: linear-gradient(-34deg, #ff8a24, #ffda24);
+  margin-top: 1px;
+}
+.mind-principle b {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 700;
+  margin-bottom: 2px;
+}
+.mind-principle span {
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+/* FAQ */
+.mind-faq {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.mind-faq-item {
+  border-radius: 14px;
+  background: #242424;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  overflow: hidden;
+  transition: border-color 0.2s ease;
+}
+.mind-faq-item[open] {
+  border-color: rgba(255, 138, 36, 0.3);
+  background: #262626;
+}
+.mind-faq-item summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.mind-faq-item summary::-webkit-details-marker { display: none; }
+.mind-faq-chev {
+  flex: 0 0 auto;
+  color: rgba(255, 255, 255, 0.4);
+  transition: transform 0.25s ease, color 0.2s ease;
+}
+.mind-faq-item[open] .mind-faq-chev {
+  transform: rotate(180deg);
+  color: #ff8a24;
+}
+.mind-faq-item p {
+  padding: 0 14px 14px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: rgba(255, 255, 255, 0.55);
+  animation: twb-fade-in 0.25s ease both;
+}
+
+/* CTA */
+.mind-cta {
+  width: 100%;
+  margin-top: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 15px 18px;
+  border: none;
+  border-radius: 16px;
+  font-family: "Plus Jakarta Sans", sans-serif;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #1c1c1c;
+  background: linear-gradient(-34deg, #ff8a24, #ffda24);
+  box-shadow: 0 10px 28px rgba(255, 138, 36, 0.24);
+  cursor: pointer;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, filter 0.18s ease;
+  animation: twb-fade-up 0.5s ease both;
+}
+.mind-cta:hover {
+  filter: brightness(1.04);
+  box-shadow: 0 14px 34px rgba(255, 138, 36, 0.32);
+  transform: translateY(-1px);
+}
+.mind-cta:active { transform: scale(0.985); }
+
+.mind-footer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+  margin-top: 22px;
+  padding-bottom: 8px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.3);
+}
+
+/* =========================================================================
+   АДАПТИВ
+   ========================================================================= */
+@media (min-width: 460px) {
+  .mind-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .mind-triple { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mind-mini { padding: 13px; }
+  .mind-hero { padding: 22px 22px 26px; }
+  .mind-stage { height: 290px; max-width: 380px; }
+  .mind-hero-title { font-size: 34px; }
+}
+
+@media (max-width: 359px) {
+  .mind-stage { height: 240px; }
+  .mind-chip { width: 146px; height: 146px; }
+  .mind-chip-body { inset: 12px; border-radius: 21px; }
+  .mind-chip-die { border-radius: 19px; }
+  .mind-trace.in,
+  .mind-trace.out { width: calc(50% - 64px); }
+  .mind-trace.v { height: calc(50% - 64px); }
+  .mind-orbit.o1 { width: 186px; height: 186px; margin: -93px 0 0 -93px; }
+  .mind-orbit.o2 { width: 214px; height: 214px; margin: -107px 0 0 -107px; }
+  .mind-hero-title { font-size: 26px; }
+}
+
+/* =========================================================================
+   KEYFRAMES
+   ========================================================================= */
+
+/* пакет идёт слева к чипу */
+@keyframes mind-packet-in {
+  0%   { left: -4px; opacity: 0; }
+  12%  { opacity: 1; }
+  85%  { opacity: 1; }
+  100% { left: 100%; opacity: 0; }
+}
+/* пакет уходит от чипа вправо */
+@keyframes mind-packet-out {
+  0%   { left: 0; opacity: 0; }
+  12%  { opacity: 1; }
+  85%  { opacity: 1; }
+  100% { left: calc(100% + 4px); opacity: 0; }
+}
+/* вертикальные подводки */
+@keyframes mind-packet-down {
+  0%   { top: -4px; opacity: 0; }
+  12%  { opacity: 1; }
+  85%  { opacity: 1; }
+  100% { top: 100%; opacity: 0; }
+}
+@keyframes mind-packet-up {
+  0%   { top: 100%; opacity: 0; }
+  12%  { opacity: 1; }
+  85%  { opacity: 1; }
+  100% { top: -4px; opacity: 0; }
+}
+
+@keyframes mind-halo {
+  0%, 100% { opacity: 0.2; transform: scale(0.96); }
+  50%      { opacity: 0.34; transform: scale(1.06); }
+}
+
+@keyframes mind-sweep {
+  0%   { top: 18%; opacity: 0; }
+  8%   { opacity: 0.55; }
+  50%  { opacity: 0.35; }
+  62%  { top: 82%; opacity: 0; }
+  100% { top: 82%; opacity: 0; }
+}
+
+@keyframes mind-chip-float {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-5px); }
+}
+
+@keyframes mind-pin-pulse {
+  0%, 100% { opacity: 0.42; }
+  45%      { opacity: 0.95; }
+}
+
+@keyframes mind-die-glow {
+  0%, 100% { opacity: 0.32; transform: scale(0.94); }
+  50%      { opacity: 0.62; transform: scale(1.05); }
+}
+
+@keyframes mind-logo-pulse {
+  0%, 100% { opacity: 0.88; transform: scale(0.995); }
+  50%      { opacity: 1; transform: scale(1.015); }
+}
+
+@keyframes mind-scan {
+  0%   { transform: translateY(-45%); opacity: 0; }
+  10%  { opacity: 0.5; }
+  50%  { opacity: 0.75; }
+  90%  { opacity: 0.2; }
+  100% { transform: translateY(245%); opacity: 0; }
+}
+
+@keyframes mind-orbit {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+@keyframes mind-orbit-rev {
+  from { transform: rotate(360deg); }
+  to   { transform: rotate(0deg); }
+}
+
+@keyframes mind-phase-progress {
+  from { width: 0; }
+  to   { width: 100%; }
+}
+
+/* Фаза «обработка» — чип работает интенсивнее: контакты бегут волной,
+   кристалл светится ровнее, трассы притушены. */
+.mind-stage[data-phase="process"] .mind-chip-body {
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.55),
+    0 0 44px rgba(255, 138, 36, 0.3);
+}
+.mind-stage[data-phase="process"] .mind-pin {
+  animation-duration: 1.15s;
+}
+.mind-stage[data-phase="output"] .mind-chip-logo {
+  animation-duration: 2.2s;
+}
+
+/* Уважение к системным настройкам: гасим бесконечные анимации чипа,
+   оставляя статичную композицию. */
+@media (prefers-reduced-motion: reduce) {
+  .mind-stage-halo,
+  .mind-sweep,
+  .mind-packet,
+  .mind-pin,
+  .mind-chip,
+  .mind-chip-glow,
+  .mind-chip-logo,
+  .mind-chip-scan,
+  .mind-orbit {
+    animation: none !important;
+  }
+  .mind-chip-scan { opacity: 0; }
+  .mind-stage-halo { opacity: 0.3; }
+  .mind-phase-bar > span { width: 100%; }
+}
+
+/* ИИ-Оракул — второй вход с этой страницы */
+.mind-cta-oracle {
+  margin-top: 10px;
+  border-color: rgba(110, 160, 255, 0.35);
+  background: linear-gradient(90deg, rgba(110, 160, 255, 0.14), rgba(255, 138, 36, 0.10));
+}
+.mind-cta-oracle:hover { border-color: rgba(110, 160, 255, 0.7); }
+.mind-cta-oracle svg { color: #a8c6ff; }

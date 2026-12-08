@@ -1,0 +1,375 @@
+/* ===== Конструктор упражнения ===== */
+
+.ec-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+  z-index: 1100;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  animation: ec-fade-in 0.18s ease;
+}
+@keyframes ec-fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+.ec-modal {
+  background: #1f1f1f;
+  width: 100%;
+  max-width: 520px;
+  max-height: 92vh;
+  border-radius: 22px 22px 0 0;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 -18px 48px rgba(0, 0, 0, 0.55);
+  animation: ec-slide-in 0.26s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+@keyframes ec-slide-in {
+  from { transform: translateY(28px); opacity: 0; }
+  to   { transform: translateY(0);    opacity: 1; }
+}
+
+.ec-grabber {
+  width: 46px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  margin: 10px auto 4px;
+  flex-shrink: 0;
+}
+
+/* --- Header --- */
+.ec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 20px 12px;
+  flex-shrink: 0;
+}
+.ec-head h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 800;
+  color: #fff;
+}
+.ec-close {
+  background: #333;
+  border: none;
+  color: #fff;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.ec-close:hover { background: #444; }
+
+/* --- Body --- */
+.ec-body {
+  padding: 0 20px 8px;
+  overflow-y: auto;
+  flex: 1;
+  -webkit-overflow-scrolling: touch;
+}
+
+.ec-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.62);
+  margin: 16px 0 8px;
+}
+.ec-label:first-child { margin-top: 4px; }
+.ec-label-hint {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.48);
+}
+.ec-req { color: #FF6B00; }
+
+/* --- Inputs --- */
+.ec-input-wrap { position: relative; }
+.ec-input-icon {
+  position: absolute;
+  left: 13px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: rgba(255, 255, 255, 0.35);
+  pointer-events: none;
+}
+.ec-input,
+.ec-select,
+.ec-textarea {
+  width: 100%;
+  background: #2a2a2a;
+  border: 1px solid #3a3a3a;
+  color: #fff;
+  border-radius: 12px;
+  padding: 12px 14px;
+  font-size: 14px;
+  font-family: inherit;
+  box-sizing: border-box;
+}
+.ec-input-wrap .ec-input { padding-left: 38px; }
+.ec-input::placeholder,
+.ec-textarea::placeholder { color: rgba(255, 255, 255, 0.45); }
+.ec-input:focus,
+.ec-select:focus,
+.ec-textarea:focus {
+  outline: none;
+  border-color: #FF8A24;
+}
+.ec-textarea { resize: vertical; min-height: 68px; }
+.ec-select { appearance: none; }
+
+.ec-hint {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.35);
+  margin-top: 6px;
+  line-height: 1.45;
+}
+
+/* --- Похожие упражнения --- */
+.ec-similar {
+  margin-top: 10px;
+  background: #262626;
+  border: 1px solid #343434;
+  border-radius: 14px;
+  overflow: hidden;
+}
+.ec-similar-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.58);
+  border-bottom: 1px solid #343434;
+}
+.ec-similar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid #2f2f2f;
+  padding: 11px 12px;
+  cursor: pointer;
+  text-align: left;
+}
+.ec-similar-row:last-of-type { border-bottom: none; }
+.ec-similar-row:hover { background: #2e2e2e; }
+.ec-similar-name {
+  flex: 1;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #fff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ec-similar-chevron { color: rgba(255, 255, 255, 0.25); flex-shrink: 0; }
+
+.ec-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ec-badge.warn { background: rgba(255, 107, 0, 0.22); color: #FFB379; }
+.ec-badge.info { background: rgba(72, 149, 239, 0.24); color: #A8CBFF; }
+.ec-badge.muted { background: rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.68); }
+
+.ec-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #FFC08A;
+  background: rgba(255, 107, 0, 0.1);
+  border-top: 1px solid rgba(255, 107, 0, 0.22);
+}
+
+/* --- Chips (мышцы) --- */
+.ec-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.ec-chip {
+  background: #2a2a2a;
+  border: 1px solid #3a3a3a;
+  color: rgba(255, 255, 255, 0.72);
+  border-radius: 999px;
+  padding: 7px 13px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.ec-chip:hover { border-color: #4a4a4a; background: #333; }
+.ec-chip.active {
+  background: #FF6B00;
+  border-color: transparent;
+  color: #fff;
+}
+.ec-chip.subtle.active {
+  background: rgba(255, 107, 0, 0.16);
+  border-color: rgba(255, 107, 0, 0.5);
+  color: #FFA45C;
+}
+
+/* --- Синонимы --- */
+.ec-alias-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.ec-alias-add {
+  flex-shrink: 0;
+  width: 46px;
+  background: #2f2f2f;
+  border: 1px solid #3a3a3a;
+  color: #fff;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.ec-alias-add:hover:not(:disabled) { background: #3a3a3a; border-color: #4a4a4a; }
+.ec-alias-add:disabled { opacity: 0.4; cursor: default; }
+
+.ec-aliases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 9px;
+}
+.ec-alias {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  /* Чип растёт по содержимому и переносится целиком: раньше длинный синоним
+     сжимался и обрезал крестик удаления. */
+  flex: 0 0 auto;
+  max-width: 100%;
+  background: #2a2a2a;
+  border: 1px solid #3a3a3a;
+  color: rgba(255, 255, 255, 0.75);
+  border-radius: 999px;
+  padding: 6px 8px 6px 12px;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ec-alias button {
+  background: transparent;
+  border: none;
+  color: rgba(255, 255, 255, 0.55);
+  cursor: pointer;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  padding: 0;
+}
+.ec-alias button:hover { color: #fff; }
+
+/* --- Дополнительно --- */
+.ec-advanced-toggle {
+  width: 100%;
+  margin-top: 18px;
+  background: transparent;
+  border: 1px dashed #4a4a4a;
+  color: rgba(255, 255, 255, 0.65);
+  border-radius: 12px;
+  padding: 11px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ec-advanced-toggle:hover { color: #fff; border-color: #4a4a4a; }
+
+.ec-advanced {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 12px;
+}
+.ec-field { display: flex; flex-direction: column; }
+.ec-field .ec-label { margin-top: 0; }
+.ec-field-full { grid-column: 1 / -1; }
+
+/* --- Error --- */
+.ec-error {
+  margin-top: 14px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  color: #FCA5A5;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+/* --- Footer --- */
+.ec-foot {
+  display: flex;
+  gap: 10px;
+  padding: 14px 20px calc(16px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid #2c2c2c;
+  flex-shrink: 0;
+}
+.ec-btn {
+  border: none;
+  border-radius: 13px;
+  padding: 13px 16px;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-family: inherit;
+}
+.ec-btn.ghost {
+  background: #2f2f2f;
+  color: rgba(255, 255, 255, 0.7);
+  flex: 0 0 auto;
+}
+.ec-btn.ghost:hover { background: #3a3a3a; }
+.ec-btn.primary {
+  background: #FF6B00;
+  color: #fff;
+  flex: 1;
+}
+.ec-btn.primary:hover:not(:disabled) { background: #FF7B1C; }
+.ec-btn.primary:disabled { opacity: 0.45; cursor: default; }
+.ec-btn.warn {
+  background: rgba(255, 107, 0, 0.22);
+  color: #FFC08A;
+  border: 1px solid rgba(255, 107, 0, 0.55);
+  flex: 0 0 auto;
+}
+.ec-btn.warn:hover:not(:disabled) { background: rgba(255, 107, 0, 0.26); }
+
+@media (max-width: 380px) {
+  .ec-advanced { grid-template-columns: 1fr; }
+}

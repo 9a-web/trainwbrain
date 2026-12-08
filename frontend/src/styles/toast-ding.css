@@ -1,0 +1,112 @@
+/* ==========================================================================
+   Скин уведомлений Ding под палитру TrainWithBrain.
+
+   ding инжектит свою таблицу стилей в <head> в рантайме, то есть ПОЗЖЕ
+   нашего бандла. Поэтому переопределяем через #root: id в селекторе
+   выигрывает у их атрибутных правил без !important.
+
+   Что задаём: поверхность #2a2a30 (светлее страницы #1c1c1c), шрифт
+   приложения, семантические цвета статусов и размеры под русский текст.
+   ========================================================================== */
+
+#root .tst-viewport {
+  /* поверхность и текст */
+  --tst-bg: #2a2a30;
+  --tst-fg: #ffffff;
+  --tst-ring: rgba(255, 255, 255, 0.1);
+  --tst-shadow:
+    0 0 0 1px var(--tst-ring),
+    0 14px 34px -14px rgba(0, 0, 0, 0.72),
+    0 4px 12px -6px rgba(0, 0, 0, 0.45);
+
+  /* статусы: те же, что были в iOS-скине, чтобы смысл не поменялся */
+  --tst-success: #30d158;
+  --tst-error: #ff453a;
+  --tst-warning: #ffd60a;
+  --tst-info: #0a84ff;
+
+  /* геометрия под длинные русские фразы */
+  --tst-size: 42px;
+  --tst-radius: 21px;
+  --tst-gap: 9px;
+  --tst-pad: 15px;
+
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont,
+    "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+}
+
+/* Отступ сверху с учётом «челки»/статус-бара */
+#root .tst-viewport[data-position^="top"] {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 10px);
+}
+
+/* ---------- сама плашка ---------- */
+#root .tst {
+  border-color: rgba(255, 255, 255, 0.07);
+  /* лёгкий верхний блик, чтобы плашка не выглядела плоским прямоугольником */
+  background-image: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0) 52%
+  );
+}
+
+/* ---------- текст ---------- */
+#root .tst-title {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+#root .tst-desc {
+  font-weight: 400;
+  line-height: 1.38;
+  opacity: 0.68;
+}
+
+/* ---------- кнопка действия ---------- */
+#root .tst-action {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.1);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+#root .tst-action:active {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+/* ---------- крестик у «липких» уведомлений ---------- */
+#root .tst-close {
+  border-radius: 50%;
+  color: rgba(255, 255, 255, 0.66);
+}
+
+#root .tst-close:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* ---------- индикатор загрузки ---------- */
+#root .tst[data-type="loading"] .tst-svg path:first-child {
+  transform-origin: center;
+  animation: twb-ding-spin 820ms linear infinite;
+}
+
+@keyframes twb-ding-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- доступность: без анимаций, если так просит система ---------- */
+@media (prefers-reduced-motion: reduce) {
+  #root .tst,
+  #root .tst-svg,
+  #root .tst-svg path,
+  #root .tst-slot,
+  #root .tst[data-type="loading"] .tst-svg path:first-child {
+    animation: none !important;
+    transition: none !important;
+  }
+}

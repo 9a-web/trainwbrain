@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Globe, Send, Download, Dumbbell, CircleAlert, Check, TrendingUp, CalendarDays } from "lucide-react";
-import { toast } from "sonner";
+import { Globe, Send, Download, Dumbbell, CircleAlert, Check, TrendingUp, CalendarDays } from "@/lib/tabler-icons";
+import { toast } from "@/lib/toast";
 import { useAuth } from "@/context/AuthContext";
 import { getSharedProgram, importSharedProgram } from "@/api";
 import { getEnv, hapticNotify } from "@/lib/platform";

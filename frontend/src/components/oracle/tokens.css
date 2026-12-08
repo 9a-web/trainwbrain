@@ -1,0 +1,84 @@
+/**
+ * ИИ-Оракул 2.0 — дизайн-токены чата.
+ *
+ * ВСЕ цвета, радиусы, тени и отступы чата живут здесь. Чтобы перекрасить
+ * раздел под новый макет, достаточно переопределить переменные (например,
+ * `[data-theme="light"] .ochat { --orc-surface: #fff; }`) — в компонентах
+ * нет ни одного «магического» значения.
+ */
+
+.ochat,
+.oans,
+.ocmd {
+  /* поверхности */
+  --orc-bg: #161616;
+  --orc-surface: #1f1f1f;
+  --orc-surface-2: #262626;
+  --orc-surface-3: #2f2f2f;
+  --orc-surface-glass: rgba(31, 31, 31, 0.86);
+  --orc-line: rgba(255, 255, 255, 0.08);
+  --orc-line-strong: rgba(255, 255, 255, 0.16);
+
+  /* текст */
+  --orc-text: #f2f2f2;
+  --orc-text-dim: #b4b4b4;
+  /* Приглушённый текст раньше был #6f6f6f — на тёмном фоне это ≈2:1 по
+     контрасту, и подписи карточек не читались. #8f8f8f даёт ≈4.4:1, порог
+     WCAG AA для мелкого текста. */
+  --orc-text-mute: #8f8f8f;
+
+  /* акцент и статусы */
+  --orc-accent: #ff8a24;
+  --orc-accent-2: #ffc247;
+  --orc-accent-soft: rgba(255, 138, 36, 0.14);
+  --orc-accent-line: rgba(255, 138, 36, 0.42);
+  --orc-accent-ink: #1a1206;
+  --orc-ok: #3bd16f;
+  --orc-warn: #ffb020;
+  --orc-danger: #ff5a5a;
+  --orc-info: #4fc3f7;
+
+  /* пузыри */
+  --orc-bubble-bot: #212121;
+  --orc-bubble-user: #33261a;
+  --orc-bubble-user-line: rgba(255, 138, 36, 0.28);
+
+  /* геометрия */
+  --orc-r-xs: 8px;
+  --orc-r-sm: 12px;
+  --orc-r-md: 16px;
+  --orc-r-lg: 20px;
+  --orc-r-xl: 26px;
+  --orc-r-pill: 999px;
+
+  /* тени */
+  --orc-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --orc-shadow-2: 0 8px 24px rgba(0, 0, 0, 0.34);
+  --orc-shadow-up: 0 -8px 24px rgba(0, 0, 0, 0.30);
+  --orc-glow: 0 0 0 1px rgba(255, 138, 36, 0.22), 0 6px 18px rgba(255, 138, 36, 0.16);
+
+  /* отступы */
+  --orc-s1: 4px;
+  --orc-s2: 8px;
+  --orc-s3: 12px;
+  --orc-s4: 16px;
+  --orc-s5: 20px;
+  --orc-s6: 28px;
+
+  /* типографика */
+  --orc-fs-xs: 11px;
+  --orc-fs-sm: 12.5px;
+  --orc-fs-md: 14px;
+  --orc-fs-lg: 15.5px;
+  --orc-fs-xl: 18px;
+  --orc-lh: 1.5;
+
+  /* движение */
+  --orc-dur: 180ms;
+  --orc-ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+
+  /* Приподнятость над нижней навигацией приложения. Живое значение приходит
+     из NavChromeContext и УЖЕ включает safe-area; на иммерсивном экране чата
+     оно равно 0 — там низ занимает композер, и запас не нужен. */
+  --orc-nav: var(--twb-nav-space, 86px);
+}

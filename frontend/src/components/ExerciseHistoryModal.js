@@ -1,10 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { X, TrendingUp, Award, Calendar, Activity } from 'lucide-react';
+import { X, TrendingUp, Award, Calendar, Activity } from '@/lib/tabler-icons';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import api from '../api';
+import { useNavOverlay } from '@/context/NavChromeContext';
 import './ExerciseHistoryModal.css';
 
 function ExerciseHistoryModal({ slug, athleteId, athleteName, onClose, onSelectWeight }) {
+  // Историю показывают модалкой поверх экрана — панель навигации под ней
+  // не нужна и только мешает читать график.
+  useNavOverlay(true);
   const [history, setHistory] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
